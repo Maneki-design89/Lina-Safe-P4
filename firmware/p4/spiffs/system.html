@@ -1,0 +1,37 @@
+<!doctype html><html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-store">
+<title>LINA P4 | Basisdiagnose</title>
+<style>
+:root{color-scheme:dark}body{font:16px system-ui,Arial;background:#12161e;color:#edf0f7;margin:0;padding:24px}
+main{max-width:710px;margin:auto}h1{font-size:1.6rem}h2{font-size:1.1rem}
+section{border:1px solid #465267;border-radius:12px;padding:14px;margin:15px 0;background:#1a2330}
+.k{color:#aab7c9}.ok{color:#6ee7a0}.err{color:#fdbb74}a{color:#a7cef9}
+.code{font-family:monospace;overflow-wrap:anywhere}button{background:#274264;border:1px solid #8092a7;color:white;padding:12px;border-radius:8px}
+</style></head><body><main><h1>LINA P4 – Grundplattform</h1>
+<p>Phase 1: ESP32-P4, WLAN und USB-Webcam. Noch keine LINA-Ballonsteuerung.</p>
+<section><h2>System</h2><div id="sys">Lade Live-Status …</div></section>
+<section><h2>USB-Kameras</h2><div id="cams">Lade Kameraliste …</div></section>
+<section><h2>Bildkontrolle</h2><p><a href="/">Kameraoberfläche öffnen</a> – Kamera und Auflösung auswählen, Vorschau starten.</p><p><a href="/record.html"><strong>● Videoaufnahme starten / stoppen</strong></a> – Video im Browser speichern (WebM).</p>
+<p><a href="/api/cameras">Rohdaten: /api/cameras</a> · <a href="/api/system">Rohdaten: /api/system</a></p></section>
+<p class="k">Bei Neustart oder USB-Abziehen werden diese Werte neu abgefragt. Keine automatischen Aktoren.</p>
+</main><script>
+const escapeHtml=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function refresh(){
+ try{let r=await fetch('/api/system',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);
+ let d=await r.json(); document.getElementById('sys').innerHTML=
+ `<p><span class="k">Firmware:</span> ${escapeHtml(d.fw)}</p>`+
+ `<p><span class="k">Laufzeit:</span> ${Math.round(d.uptime_ms/1000)} s</p>`+
+ `<p><span class="k">RAM frei:</span> ${Math.round(d.heap_free/1024)} KiB</p>`+
+ `<p><span class="k">PSRAM frei:</span> ${Math.round(d.psram_free/1024)} KiB</p>`+
+ `<p><span class="k">Verbunden:</span> <b class="${d.camera_count?'ok':'err'}">${d.camera_count} Kamera(s)</b></p>`;
+ }catch(e){document.getElementById('sys').textContent='Status nicht erreichbar: '+e.message;}
+ try{let r=await fetch('/api/cameras',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);
+ let d=await r.json();let cs=Array.isArray(d.cameras)?d.cameras:[];
+ document.getElementById('cams').innerHTML=cs.length?
+ cs.map(c=>`<p>USB-Kamera #${escapeHtml(c.id)}: ${(c.resolutions||[]).map(x=>`${x.width}×${x.height}`).join(', ')||'Keine MJPEG-Modi'}</p>`).join(''):
+ '<p class="err">Keine kompatible USB-Kamera erkannt. USB-Stromversorgung und Monitor prüfen.</p>';
+ }catch(e){document.getElementById('cams').textContent='Kameraliste nicht erreichbar: '+e.message;}
+}
+refresh();setInterval(refresh,3000);
+</script></body></html>

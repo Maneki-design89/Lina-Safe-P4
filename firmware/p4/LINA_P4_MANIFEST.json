@@ -1,0 +1,15 @@
+{
+  "product": "LINA-P4-BASIS-0.1",
+  "board": "Waveshare ESP32-P4-WIFI6-DB-M (SKU 35796, KIT A SKU 35802)",
+  "upstream_url": "https://github.com/espressif/esp-iot-solution/archive/refs/heads/master.zip",
+  "download_sha256": "77b2637e75e4f5384e5b5a6eaa1400a513d5f5a1d01f2897f114c68e33efded3",
+  "flash_target": "esp32p4",
+  "upstream_example": "examples/usb/host/usb_hub_dual_camera",
+  "local_ap_ssid": "REDACTED_FOR_CODEX_CLOUD",
+  "local_ap_password": "REDACTED_FOR_CODEX_CLOUD",
+  "note": "ESP-IDF build and physical board test NOT performed by package author",
+  "original_installer_radio_profile": "esp32c5",
+  "active_esp_hosted_profile": "esp32c6",
+  "physical_companion_chip": "not independently verified",
+  "profile_note": "C6 selected in verified working user configuration; physical chip ID not inferred"
+}

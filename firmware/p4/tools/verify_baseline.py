@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Read-only structural verification of the Codex working copy (no hardware claims)."""
+import hashlib, json, pathlib, sys
+root=pathlib.Path(__file__).resolve().parents[1]
+hashes=json.loads((root/'docs/INCLUDED_SHA256.json').read_text(encoding='utf-8'))
+failed=[]
+for rel,digest in hashes.items():
+    p=root/rel
+    if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest()!=digest:
+        failed.append(rel)
+config=(root/'sdkconfig.cloud-example').read_text(encoding='utf-8')
+requirements={
+ 'CONFIG_IDF_TARGET="esp32p4"',
+ 'CONFIG_SLAVE_IDF_TARGET_ESP32C6=y',
+ 'CONFIG_ESP_HOSTED_CP_TARGET_ESP32C6=y',
+ 'CONFIG_ESP_HOSTED_SDIO_BUS_WIDTH=4',
+ 'CONFIG_ESP_HOSTED_SDIO_CLOCK_FREQ_KHZ=40000',
+ 'CONFIG_PARTITION_TABLE_OFFSET=0x9000',
+ 'CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=4096',
+}
+for item in requirements:
+    if item not in config.splitlines():failed.append('CONFIG_MISSING: '+item)
+for item in ('CONFIG_ESP_WIFI_PASSWORD=','CONFIG_ESP_WIFI_SOFTAP_PASSWORD='):
+    matches=[l for l in config.splitlines() if l.startswith(item)]
+    if len(matches)!=1 or 'REDACTED_NOT_FOR_DEVICE' not in matches[0]:failed.append('REDACTION_MISSING: '+item)
+if (root/'sdkconfig').exists():failed.append('WARNING: sdkconfig exists; verify it contains no live credentials before commit')
+if failed:
+    print('FAIL: source integrity/config gate',*failed,sep='\n  - ');sys.exit(1)
+print(f'PASS: {len(hashes)} original source files preserved; key P4/C6 configuration and credential redaction verified.')
+print('This is not a compiler build, image equivalence test, or hardware validation.')

@@ -1,0 +1,652 @@
+<!doctype html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-store"><title>LINA P4 – Videoaufnahme</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}body{font-family:system-ui,Arial,sans-serif;margin:0;background:#111827;color:#f3f4f6;line-height:1.45}main{max-width:820px;margin:auto;padding:18px}
+h1{font-size:1.5rem;margin:.4rem 0}.muted{color:#b9c5d4}.small{font-size:.9rem}
+section{background:#1c2939;border:1px solid #46566c;border-radius:12px;padding:14px;margin:14px 0}
+button,select{font:inherit;background:#304661;color:#fff;border:1px solid #8294a6;border-radius:9px;padding:10px 13px;min-height:44px}button{cursor:pointer}button:disabled{opacity:.45;cursor:not-allowed}
+button.primary{background:#246b55}button.stop{background:#9d3434}button.download{background:#365c9b}
+.controls{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}.field{display:flex;gap:8px;align-items:center;flex-wrap:wrap}label{font-weight:600}
+#preview{display:block;max-width:100%;max-height:70vh;object-fit:contain;margin:auto;border-radius:6px;background:#0d1118}
+#previewBox{position:relative;background:#0b1119;min-height:160px;border-radius:8px;display:grid;place-items:center}
+#state{font-weight:700}#state.warn{color:#ffd38e}#state.error{color:#ff8f8f}#state.good{color:#8aefb2}
+.recording{display:inline-block;width:10px;height:10px;background:#f55;border-radius:50%;margin-right:8px;vertical-align:baseline}
+a{color:#9dcdfa}#downloadLink{display:inline-block;padding:11px 15px;border-radius:9px;background:#365c9b;color:white;text-decoration:none;font-weight:bold}
+summary{cursor:pointer}.footer{margin-top:15px;color:#aab8cc;font-size:.87rem}
+</style></head><body><main>
+<nav><a href="/">Zur Kameraoberfläche</a> · <a href="/system.html">Systemstatus</a></nav>
+<h1>LINA P4 – Video aufnehmen</h1>
+<p class="muted">Aufzeichnung im Browser – der ESP32-P4 speichert keine Videodatei. Kamera-/WLAN-Firmware bleiben unverändert.</p>
+<section>
+<div class="field"><label for="cam">Kamera</label><select id="cam" aria-label="Kamera auswählen"></select>
+<label for="res">Auflösung</label><select id="res" aria-label="Auflösung auswählen"></select></div>
+<div class="controls"><button id="previewStart" class="primary">Livebild starten</button><button id="previewStop" disabled>Livebild beenden</button></div>
+<div id="previewBox"><img id="preview" alt="LINA-Kamera-Livebild"/></div>
+<p class="small muted">Andere P4-Kameravorschauen vorher schließen. Die Auflösung wird beim Starten der Vorschau aktiviert; im laufenden Betrieb nicht umschalten.</p>
+</section>
+<section>
+<div class="controls"><button id="recStart" class="primary" disabled>● Aufnahme starten</button><button id="recStop" class="stop" disabled>■ Aufnahme stoppen</button></div>
+<p id="state" role="status" aria-live="polite">Kameraliste wird geladen …</p>
+<p id="stats" class="small muted">Noch keine Aufnahme.</p>
+<div id="downloadArea" hidden><p><a id="downloadLink" href="#" download>Video speichern (WebM)</a></p>
+<p id="fileInfo" class="small muted"></p></div>
+<p class="small muted">Maximal 60 Sekunden pro Aufnahme. Nach „Aufnahme stoppen“ auf „Video speichern“ drücken. Während der Aufnahme den Tab geöffnet und sichtbar lassen.</p>
+</section>
+<section><details><summary>Wichtig für die LINA-Messdaten</summary>
+<p>Die WebM-Datei enthält die Browseransicht der empfangenen MJPEG-Bilder. Es ist <b>keine unveränderte UVC-Rohdatenaufzeichnung</b>. Die eingestellten 30 fps sind eine Obergrenze für die Browseraufnahme, keine Messung der Kamerabildrate.</p>
+<p>Browser, WLAN und Video-Kodierung können Verzögerungen verursachen. Mit diesem Video prüfen wir zuerst sichtbar erkennbare Ballonbewegungen; echte Kamera-Latenz und Einzelbild-Zeitstempel müssen später separat gemessen werden.</p>
+</details></section>
+<p class="footer">LINA P4 Web-Recorder v0.3 + Optik-Merge V0.9.3 (Bett-Trennung) · rein optisch, keine Steuerbefehle an S3</p>
+<style>
+#obsCanvas{display:block;width:100%;max-width:640px;height:auto;aspect-ratio:4/3;background:#0b1119;border:2px solid #526378;border-radius:7px;margin:12px auto;touch-action:none;cursor:crosshair}
+#obsStatus{font-weight:700}#obsStatus[data-quality="uncertain"]{color:#ffcb74}#obsStatus[data-quality="ok"]{color:#8aefb2}#obsStatus[data-quality="presence"]{color:#8fe9ff}
+#obsPanel .small{overflow-wrap:anywhere}#obsHelp{font-weight:600;color:#a8d4ff}
+</style>
+<section id="obsPanel">
+<h2>Optischer Live-Observer V0.9.3 – Ballon-Erkennung getrennt von Bett und Größenmessung (experimentell)</h2>
+<p class="small muted">Diagnostischer Erkennungsmodus unabhängig von Gelb/Rot. Automatisch: Bettkante und Anschluss einmalig markieren, VOR dem Füllen den leeren Hintergrund speichern und starten. Bereits aufgeblasen: Wand und Ballon einmalig markieren. Die Ballon-Anwesenheit darf trotz verdeckter Unterseite erkannt werden; eine Größenmessung bleibt dabei UNGÜLTIG. <b>Keine Ziel-/Abschaltfreigabe.</b></p>
+<p class="small muted"><b>Einmalige Einrichtung:</b> Bettoberkante mit zwei Punkten, Anschluss, Richtung, Referenz vor dem Füllen. Danach Erkennung starten. Bei unverändertem Aufbau ist nicht bei jedem Durchlauf alles neu zu markieren.</p>
+<div class="controls">
+<button id="obsBed">1. Bettkante – zwei Punkte</button>
+<button id="obsNozzle">2. Anschluss markieren</button>
+<button id="neckDirection">3. Halsrichtung markieren</button>
+<button id="obsCalibrate">4. Leeres Referenzbild</button>
+<button id="obsStart" class="primary" disabled>5. Erkennung starten</button>
+<button id="obsStop" disabled>Stoppen</button>
+<button id="obsCsv" disabled>CSV speichern</button>
+</div>
+<details><summary>Weitere Optionen (für den normalen Test nicht erforderlich)</summary><div class="controls">
+<button id="obsBedReset">Bettgrenze löschen</button>
+<button id="obsRoi">Bildbereich zeichnen</button>
+<button id="obsBg">Leere Wand markieren</button>
+<button id="obsAnchor">Ballon im Bild markieren (bereits aufgeblasen)</button>
+<button id="obsRoiReset">Bereich zurücksetzen</button>
+</div></details>
+<p id="obsHelp" class="small">Einmal die Bettoberkante festlegen, auf einen ballonsfreien Wandpunkt klicken, danach in den Ballonkörper (nicht auf den Glanzpunkt). Bei neuer Ballonfarbe neu markieren. Die Parameter werden nicht als universell kalibriert ausgegeben.</p>
+<p id="obsStatus" role="status" data-quality="uncertain">Livebild starten und Ballon markieren.</p>
+<p id="obsMetrics" class="small muted">Keine Messwerte.</p>
+<div style="border:1px solid #5e86a1;border-radius:8px;padding:10px;margin:10px 0;background:#162e3d">
+<strong>V0.9.1 – Halszone am Schlauchanschluss</strong>
+<p class="small muted">Einmal Anschluss und Bettkante markieren, VOR dem Füllen das Referenzbild speichern. Halszonen-Proben sind lokal und koennen auch bei abgeschnittener Ballonkörper-Kontur auswertbar sein. Nur Bildprojektion, keine mm-Messung.</p>
+<p id="neckStatus" role="status">Halszone nicht kalibriert.</p><p id="neckMetrics" class="small muted">Noch keine Halswerte.</p>
+<p class="small muted">Cyan/Violett = Halszonen-Querschnittsproben. Nie TARGET, NECK_MAX oder Sicherheitsabschaltung; kein Zugriff auf Ventile.</p>
+<p id="edgeMetrics" class="small muted">Kantenpruefung: vor dem Fuellen Anschluss, Richtung und leeres Referenzbild festlegen. Gelber Ring = unabhaengiger Konturkandidat, kein gemessener Durchmesser.</p>
+</div>
+<canvas id="obsCanvas" width="640" height="480" aria-label="Großes Kamerabild: Bereich aufziehen oder Ballonposition antippen"></canvas>
+<p class="small muted">Blau = Bildbereich, Rot = vom Algorithmus ignoriertes Bett, Violett = Ballonmarkierung, Türkis = ausgewählter sichtbarer Körperbereich; Grün nur bei validierter Körperkontur; Türkis zeigt ausschließlich zum Kantenkandidaten passende sichtbare Teilflächen. Randkontakt/Bett = keine Größenmessung, aber separater Anwesenheitsmarker. Keine Ventil- oder TARGET-Steuerung.</p>
+</section>
+<script>
+(() => {
+'use strict';
+const byId=id=>document.getElementById(id);
+const preview=byId('preview'), status=byId('obsStatus'), metrics=byId('obsMetrics');
+const canvas=byId('obsCanvas'), gc=canvas.getContext('2d');
+const cal=byId('obsCalibrate'), start=byId('obsStart'), stop=byId('obsStop');
+const roiBtn=byId('obsRoi'), anchorBtn=byId('obsAnchor'), reset=byId('obsRoiReset'), csv=byId('obsCsv'), help=byId('obsHelp');
+const bedBtn=byId('obsBed'), bedReset=byId('obsBedReset'), bgBtn=byId('obsBg'), nozzleBtn=byId('obsNozzle');
+const neckStatus=byId('neckStatus'),neckMetrics=byId('neckMetrics'),neckDirection=byId('neckDirection'),edgeMetrics=byId('edgeMetrics');
+const W=160,H=120,S=4,PIX=W*H, PERIOD=200;
+const tmp=document.createElement('canvas');tmp.width=W;tmp.height=H;
+const tx=tmp.getContext('2d',{willReadFrequently:true});
+const maskCanvas=document.createElement('canvas');maskCanvas.width=W;maskCanvas.height=H;
+const mx=maskCanvas.getContext('2d',{willReadFrequently:true});
+let roi={x0:5,y0:6,x1:155,y1:114};
+let bed=null,bedFirst=null,anchorRgb=null,bgRgb=null,anchorMode='balloon',missCount=0;
+function bedY(x){if(!bed)return H+100;const dx=bed.b.x-bed.a.x;if(Math.abs(dx)<1)return H+100;return bed.a.y+(x-bed.a.x)*(bed.b.y-bed.a.y)/dx;}
+function allowed(x,y){return !bed||y<bedY(x)-1;}
+function clearTracking(){previous=null;history=[];prevCandidate=null;cachedMask=null;missCount=0;neckHistory=[];neckLast=null;edgePrev=null;edgeLast=null;presenceRuns=0;presencePrev=null;edgeMetrics.textContent='Kantenpruefung: Referenz und Anschluss erforderlich.';neckStatus.textContent='Halszone: neuer Lauf erforderlich.';neckMetrics.textContent='Keine gueltige Halsbeobachtung.';}
+
+let anchor=null,reference=null, timer=null, previewTimer=null, pickMode=null, dragStart=null,dragEnd=null;
+let log=[],history=[],previous=null, startTime=0, prevCandidate=null, cachedMask=null, cachedQuality='uncertain';
+let neckHistory=[],neckLast=null,neckDir=null,edgePrev=null,edgeLast=null;
+let presenceRuns=0,presencePrev=null;
+const kernel=[];for(let dy=-2;dy<=2;dy++)for(let dx=-2;dx<=2;dx++)if(dx*dx+dy*dy<=5)kernel.push([dx,dy]);
+function notify(msg,q='uncertain'){status.textContent=msg;status.dataset.quality=q;}
+function controls(){start.disabled=!!timer||!anchor||(!bgRgb&&!reference);stop.disabled=!timer;cal.disabled=!!timer;csv.disabled=!log.length;}
+function sample(){if(preview.naturalWidth!==640||preview.naturalHeight!==480)throw Error('Livebild 640×480 erforderlich. Erst Vorschau starten.');tx.drawImage(preview,0,0,W,H);return tx.getImageData(0,0,W,H);}
+function coords(e){const r=canvas.getBoundingClientRect();return {x:Math.max(0,Math.min(W-1,Math.floor((e.clientX-r.left)*W/r.width))),y:Math.max(0,Math.min(H-1,Math.floor((e.clientY-r.top)*H/r.height))) };}
+function draw(frame=null,mask=cachedMask,obj=prevCandidate,quality=cachedQuality){
+ if(preview.naturalWidth!==640)return;
+ gc.clearRect(0,0,640,480);gc.drawImage(preview,0,0,640,480);
+ if(mask){const over=mx.createImageData(W,H);for(let p=0;p<PIX;p++)if(mask[p]){const i=4*p;over.data[i]=35;over.data[i+1]=210;over.data[i+2]=220;over.data[i+3]=95;}mx.putImageData(over,0,0);gc.save();gc.imageSmoothingEnabled=false;gc.drawImage(maskCanvas,0,0,640,480);gc.restore();}
+ if(bed){
+   gc.save();gc.fillStyle='rgba(221,53,57,0.15)';gc.beginPath();gc.moveTo(0,Math.max(0,Math.min(480,bedY(0)*S)));gc.lineTo(640,Math.max(0,Math.min(480,bedY(159)*S)));gc.lineTo(640,480);gc.lineTo(0,480);gc.closePath();gc.fill();
+   gc.strokeStyle='#ff656b';gc.lineWidth=4;gc.beginPath();gc.moveTo(bed.a.x*S,bed.a.y*S);gc.lineTo(bed.b.x*S,bed.b.y*S);gc.stroke();gc.restore();
+ }
+ if(bedFirst){gc.save();gc.fillStyle='#ff656b';gc.beginPath();gc.arc(bedFirst.x*S,bedFirst.y*S,7,0,2*Math.PI);gc.fill();gc.restore();}
+ gc.lineWidth=3;gc.strokeStyle='#329bff';gc.strokeRect(roi.x0*S,roi.y0*S,(roi.x1-roi.x0)*S,(roi.y1-roi.y0)*S);
+ if(obj){gc.strokeStyle=quality==='ok'?'#41ef86':'#ffb55e';gc.lineWidth=3;gc.strokeRect(obj.x0*S,obj.y0*S,(obj.x1-obj.x0+1)*S,(obj.y1-obj.y0+1)*S);}
+ if(edgeLast){gc.save();gc.setLineDash([7,7]);gc.strokeStyle='#ffe066';gc.lineWidth=2;gc.beginPath();gc.arc(edgeLast.x*S,edgeLast.y*S,edgeLast.r*S,0,2*Math.PI);gc.stroke();gc.restore();}
+ if(anchor&&neckDir){gc.save();gc.strokeStyle='#47e8f0';gc.lineWidth=3;gc.beginPath();gc.moveTo(anchor.x*S,anchor.y*S);gc.lineTo((anchor.x+neckDir.x*28)*S,(anchor.y+neckDir.y*28)*S);gc.stroke();gc.restore();}
+ if(anchor){const x=anchor.x*S,y=anchor.y*S;gc.strokeStyle='#d783ff';gc.lineWidth=3;gc.beginPath();gc.moveTo(x-14,y);gc.lineTo(x+14,y);gc.moveTo(x,y-14);gc.lineTo(x,y+14);gc.stroke();}
+ if(neckLast?.positions?.length){gc.save();gc.lineWidth=2;for(let i=0;i<neckLast.positions.length;i++){
+ const q=neckLast.positions[i];gc.strokeStyle=i===0?'#47e8f0':'#d68afa';gc.beginPath();
+ gc.moveTo((q.x-q.vx*q.radius)*S,(q.y-q.vy*q.radius)*S);
+ gc.lineTo((q.x+q.vx*q.radius)*S,(q.y+q.vy*q.radius)*S);gc.stroke();}gc.restore();}
+ if(pickMode==='roi'&&dragStart&&dragEnd){gc.strokeStyle='yellow';gc.lineWidth=4;gc.strokeRect(Math.min(dragStart.x,dragEnd.x)*S,Math.min(dragStart.y,dragEnd.y)*S,Math.abs(dragStart.x-dragEnd.x)*S,Math.abs(dragStart.y-dragEnd.y)*S);}
+}
+function background(){if(timer)pause();try{const f=sample();reference=new Uint8Array(PIX*3);for(let p=0;p<PIX;p++){const a=p*4,b=p*3;reference[b]=f.data[a];reference[b+1]=f.data[a+1];reference[b+2]=f.data[a+2];}clearTracking();notify('Referenz gespeichert. Erst nach sichtbarer Änderung auswerten.','ok');draw();controls();}catch(e){notify(e.message);}}
+function pause(){if(timer){clearInterval(timer);timer=null;}controls();}
+function enter(mode){pause();pickMode=mode;dragStart=dragEnd=null;clearTracking();
+ if(mode==='bed')bedFirst=null;
+ help.textContent=mode==='bed'?'Bettkante: links und rechts anklicken; alles darunter wird nur aus der Messung ausgeschlossen.':mode==='roi'?'Den erwarteten Ballonbereich aufziehen.':'bg'===mode?'Auf eine UNBEDECKTE Stelle der dunklen Wand klicken. Nicht auf Ballon, Schlauch oder Glanzpunkt.':mode==='nozzle'?'Anschlussposition markieren, danach Halsrichtung und VOR dem Füllen den leeren Hintergrund festlegen.':mode==='neckDir'?'Richtungspunkt auf der Achse vom Schlauch in den Ballon setzen (im Testbild nach rechts).':'Ballon moeglichst mittig antippen – nicht auf Glanzpunkt oder Bett.';
+ notify(mode==='bed'?'Bettkante: ersten Punkt setzen.':mode==='roi'?'Bildbereich zeichnen.':mode==='bg'?'Eine freie Wandstelle antippen.':mode==='nozzle'?'Anschlussstelle antippen.':mode==='neckDir'?'Punkt in Fuellrichtung VOR dem Anschluss antippen.':'Bitte Ballonkoerper antippen.');draw();}
+function morph(input,erode){const out=new Uint8Array(PIX);for(let y=roi.y0;y<roi.y1;y++)for(let x=roi.x0;x<roi.x1;x++){if(!allowed(x,y))continue;let hit=erode?1:0;for(const [dx,dy] of kernel){const xx=x+dx,yy=y+dy;const v=xx>=roi.x0&&xx<roi.x1&&yy>=roi.y0&&yy<roi.y1&&allowed(xx,yy)?input[yy*W+xx]:0;if(erode&&!v){hit=0;break;}if(!erode&&v){hit=1;break;}}out[y*W+x]=hit;}return out;}
+function components(mask,loose=false){const seen=new Uint8Array(PIX),queue=new Int32Array(PIX),objs=[];
+ for(let y=roi.y0;y<roi.y1;y++)for(let x=roi.x0;x<roi.x1;x++){
+  const seed=y*W+x;if(!allowed(x,y)||!mask[seed]||seen[seed])continue;
+  let front=0,back=1,sx=0,sy=0,x0=x,x1=x,y0=y,y1=y;queue[0]=seed;seen[seed]=1;
+  while(front<back){const p=queue[front++],px=p%W,py=(p/W)|0;sx+=px;sy+=py;x0=Math.min(x0,px);x1=Math.max(x1,px);y0=Math.min(y0,py);y1=Math.max(y1,py);
+   for(const step of [-1,1,-W,W]){const q=p+step,qx=q%W,qy=(q/W)|0;if((step===-1||step===1)&&Math.abs(qx-px)!==1)continue;
+    if(qx<roi.x0||qx>=roi.x1||qy<roi.y0||qy>=roi.y1||!allowed(qx,qy)||seen[q]||!mask[q])continue;queue[back++]=q;seen[q]=1;}}
+  const width=x1-x0+1,height=y1-y0+1,fill=back/(width*height),asp=width/height;
+  if(back<42||width<8||height<8||fill<.35||asp<.45||asp>(loose?4.0:2.2))continue;
+  objs.push({area:back,x0,x1,y0,y1,cx:sx/back,cy:sy/back,fill,members:queue.slice(0,back)});
+ }return objs;
+}
+function pixelColor(f,x,y){let v=[[],[],[]];for(let yy=Math.max(0,y-2);yy<=Math.min(H-1,y+2);yy++)for(let xx=Math.max(0,x-2);xx<=Math.min(W-1,x+2);xx++){let a=(yy*W+xx)*4;for(let c=0;c<3;c++)v[c].push(f.data[a+c]);}return v.map(z=>{z.sort((a,b)=>a-b);return z[Math.floor(z.length/2)];});}
+// V0.8: anchored foreground/background *opponent* feature model. No fixed hue, yellow or brightness threshold.
+function opponent(r,g,b){return [1.5*(r-g),1.2*(r-b),.45*(r+g+b)/3];}
+function featureDistance(a,b){return Math.hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]);}
+function colorMask(f){
+ if(!anchor||anchorMode!=='balloon'||!anchorRgb||!bgRgb)return {mask:new Uint8Array(PIX),contrast:false,reason:anchorMode==='nozzle'?'AUTOMATISCH_MIT_REFERENZ':'WAND_ODER_BALLON_NICHT_MARKIERT'};
+ const fg=opponent(...anchorRgb),bg=opponent(...bgRgb),contrast=featureDistance(fg,bg);
+ // Dark red against charcoal is a small chromatic difference. Never raise threshold until all wall pixels pass.
+ if(contrast<13)return {mask:new Uint8Array(PIX),contrast:false,reason:'KONTRAST_ZU_GERING'};
+ const mask=new Uint8Array(PIX);
+ for(let y=roi.y0;y<roi.y1;y++)for(let x=roi.x0;x<roi.x1;x++){
+  if(!allowed(x,y))continue;
+  const p=y*W+x,a=p*4,feat=opponent(f.data[a],f.data[a+1],f.data[a+2]);
+  const df=featureDistance(feat,fg),db=featureDistance(feat,bg);
+  if(db>Math.max(8,contrast*.25)&&df<db*.85)mask[p]=1;
+ }
+ return {mask,contrast:true,contrastScore:contrast};
+}
+// 3x3 square opening/closing removes thin strands. The core is restricted to a rounded body
+// near the user's marked point, not the whole foreground component, which can include bed.
+function morphology(input,erosion,r){const out=new Uint8Array(PIX);
+ for(let y=roi.y0;y<roi.y1;y++)for(let x=roi.x0;x<roi.x1;x++){
+  if(!allowed(x,y))continue;let a=erosion?1:0;
+  for(let dy=-r;dy<=r;dy++){for(let dx=-r;dx<=r;dx++){
+   const xx=x+dx,yy=y+dy,inside=xx>=roi.x0&&xx<roi.x1&&yy>=roi.y0&&yy<roi.y1&&allowed(xx,yy);
+   const v=inside?input[yy*W+xx]:0;
+   if(erosion&&!v){a=0;break;}
+   if(!erosion&&v){a=1;break;}
+  }if((erosion&&!a)||(!erosion&&a))break;}out[y*W+x]=a;
+ }return out;
+}
+function cleanMask(mask){return morphology(morphology(morphology(morphology(mask,false,2),true,2),true,1),false,1);}
+function refineBody(o){
+ if(!o||!anchor)return null;
+ const body=new Uint8Array(PIX);for(const p of o.members)body[p]=1;
+ // Chamfer distance transform, 4+diagonal neighborhood. Center restricted near user seed or prior center.
+ const dist=new Uint16Array(PIX),maxD=6000,diag=14,axial=10;
+ for(let p=0;p<PIX;p++)if(body[p])dist[p]=maxD;
+ for(let y=1;y<H;y++)for(let x=1;x<W-1;x++){const p=y*W+x;if(!body[p])continue;
+  dist[p]=Math.min(dist[p],dist[p-1]+axial,dist[p-W]+axial,dist[p-W-1]+diag,dist[p-W+1]+diag);}
+ for(let y=H-2;y>=0;y--)for(let x=W-2;x>=1;x--){const p=y*W+x;if(!body[p])continue;
+  dist[p]=Math.min(dist[p],dist[p+1]+axial,dist[p+W]+axial,dist[p+W-1]+diag,dist[p+W+1]+diag);}
+ const target=previous||anchor;let top=0,center=-1;
+ for(let p=0;p<PIX;p++){
+  if(!body[p])continue;const x=p%W,y=(p/W)|0;
+  if(Math.hypot(x-target.x,y-target.y)>Math.max(25,Math.min(45,Math.sqrt(o.area)*.55)))continue;
+  if(dist[p]>top){top=dist[p];center=p;}
+ }
+ const r=top/10;
+ if(center<0||r<6)return null;
+ const cx=center%W,cy=(center/W)|0;
+ const out=new Uint8Array(PIX),members=[];
+ const lim=(r*1.28)**2;
+ for(const p of o.members){const x=p%W,y=(p/W)|0;if((x-cx)**2+(y-cy)**2<=lim){out[p]=1;members.push(p);}}
+ if(members.length<45)return null;
+ let x0=W,y0=H,x1=0,y1=0,sx=0,sy=0;
+ for(const p of members){const x=p%W,y=(p/W)|0;sx+=x;sy+=y;x0=Math.min(x0,x);y0=Math.min(y0,y);x1=Math.max(x1,x);y1=Math.max(y1,y);}
+ return {area:members.length,cx:sx/members.length,cy:sy/members.length,x0,y0,x1,y1,members,coreCx:cx,coreCy:cy,coreRadius:r};
+}
+function choose(objs){
+ if(!objs.length)return null;
+ if(anchor){
+  const target=previous||{x:anchor.x,y:anchor.y};
+  const dist=o=>Math.hypot(o.cx-target.x,o.cy-target.y);
+  const near=objs.filter(o=>dist(o)<(previous?34:42));
+  if(!near.length)return null;
+  near.sort((a,b)=>(dist(a)*3-a.area*.012)-(dist(b)*3-b.area*.012));
+  return near[0];
+ }
+ objs.sort((a,b)=>b.area-a.area);
+ if(objs.length>1&&objs[1].area>objs[0].area*.65)return null;
+ return objs[0];
+}
+// V0.9.2: independent color-blind edge-circle *evidence* based on the
+// V0.8 offline Hough hypothesis. This is NOT cv2.HoughCircles/GrabCut and
+// cannot claim the same validation. No radius from here becomes a valid size.
+// At 160x120 this is intentionally only a coarse, nozzle-directed vote.
+const EDGE_ANGLES=Array.from({length:32},(_,i)=>2*Math.PI*i/32);
+function edgeCircleEvidence(f){
+ if(anchorMode!=='nozzle'||!anchor||!neckDir||!reference)return null;
+ const a=f.data,gray=new Float32Array(PIX),edge=new Uint8Array(PIX);
+ for(let p=0;p<PIX;p++){const i=p*4;gray[p]=a[i]*.299+a[i+1]*.587+a[i+2]*.114;}
+ for(let y=1;y<H-1;y++)for(let x=1;x<W-1;x++){
+   const p=y*W+x;edge[p]=(Math.abs(gray[p+1]-gray[p-1])+Math.abs(gray[p+W]-gray[p-W])>46)?1:0;
+ }
+ const delta=(p)=>{
+   const i=p*4,j=p*3;
+   return Math.max(Math.abs(a[i]-reference[j]),Math.abs(a[i+1]-reference[j+1]),Math.abs(a[i+2]-reference[j+2]));
+ };
+ const ux=neckDir.x,uy=neckDir.y,vx=-uy,vy=ux;
+ let best=null;
+ for(let r=12;r<=46;r+=2)for(let side=-9;side<=12;side+=3)for(let end=-3;end<=6;end+=3){
+   const cx=anchor.x+(r+end)*ux+side*vx,cy=anchor.y+(r+end)*uy+side*vy;
+   if(cx-r<3||cx+r>W-3||cy-r<3||cy+r>H-3||!allowed(Math.round(cx),Math.round(cy)))continue;
+   let support=0,bedCross=false,roiCross=false;
+   for(const angle of EDGE_ANGLES){
+     const x=Math.round(cx+r*Math.cos(angle)),y=Math.round(cy+r*Math.sin(angle));
+     if(!allowed(x,y))bedCross=true;
+     if(x<=roi.x0+1||x>=roi.x1-2||y<=roi.y0+1||y>=roi.y1-2)roiCross=true;
+     let hit=false;
+     for(let dy=-1;dy<=1&&!hit;dy++)for(let dx=-1;dx<=1;dx++)if(edge[(y+dy)*W+x+dx]){hit=true;break;}
+     if(hit)support++;
+   }
+   // Reference evidence sampled INSIDE, not from bright reflections on the ring.
+   const ix=Math.round(cx),iy=Math.round(cy),off=Math.round(r*.43);
+   let sum=0,n=0;
+   for(const [dx,dy] of [[0,0],[off,0],[-off,0],[0,off],[0,-off],[off>>1,off>>1],[-(off>>1),off>>1]]){
+     const x=ix+dx,y=iy+dy;
+     if(x<0||x>=W||y<0||y>=H||!allowed(x,y))continue;
+     sum+=delta(y*W+x);n++;
+   }
+   const change=n?sum/n:0,coverage=support/EDGE_ANGLES.length;
+   // Required edge and reference change; do not accept static background circles.
+   if(change<42||coverage<.47)continue;
+   const score=.66*coverage+.34*Math.min(1,change/38);
+   const temporalPenalty=edgePrev?Math.min(.12,.0015*Math.hypot(cx-edgePrev.x,cy-edgePrev.y)+.003*Math.abs(r-edgePrev.r)):0;
+   const weighted=score-temporalPenalty;
+   if(!best||weighted>best.weighted)best={x:cx,y:cy,r,score,weighted,edgeSupport:coverage,refChange:change,
+     partial:bedCross||roiCross,reason:bedCross?'bettkontakt':roiCross?'bildbereich':'',source:'edge+referenz'};
+ }
+ return best&&best.score>=.55?best:null;
+}
+
+// V0.9.1: local projected cross-sections near the nozzle, no valve control.
+// Never label a full balloon neck or target state from these measurements.
+function neckObserve(frame,body,t){
+ const invalid=(state,reason,positions=[])=>({state,quality:'invalid',reason,positions,near_px:'',middle_px:'',far_px:'',upper_near_px:'',upper_far_px:'',growth_px_s:''});
+ if(anchorMode!=='nozzle'||!anchor)return invalid('NICHT_KALIBRIERT','Anschluss nicht markiert');
+ if(!reference)return invalid('NICHT_KALIBRIERT','Leeres Referenzbild fehlt');
+ if(!bed)return invalid('HALSZONE_UNSICHER','Bettgrenze fehlt');
+ if(!neckDir)return invalid('HALSZONE_UNSICHER','Halsrichtung noch nicht kalibriert');
+ if(!body)return invalid('HALSZONE_UNSICHER','Kein zugeordneter Ballonkoerper');
+ const vx=body.cx-anchor.x,vy=body.cy-anchor.y,dist=Math.hypot(vx,vy);
+ if(dist<8||dist>68)return invalid('HALSZONE_UNSICHER','Koerper nicht plausibel am Anschluss');
+ const ux=neckDir.x,uy=neckDir.y,px=-uy,py=ux,raw=frame.data;
+ if((vx*ux+vy*uy)/dist<.35)return invalid('HALSZONE_UNSICHER','Ballon nicht vor dem Anschluss');
+ // Estimate uniform lighting shift from a clear part of the fixed wall.
+ const offsets=[[],[],[]];
+ for(let y=Math.max(roi.y0,9);y<Math.min(roi.y1,24);y+=3)
+  for(let x=Math.max(roi.x0,6);x<Math.min(roi.x1,150);x+=13){
+   if(!allowed(x,y)||Math.hypot(x-anchor.x,y-anchor.y)<23)continue;
+   const a=(y*W+x)*4,b=(y*W+x)*3;
+   for(let c=0;c<3;c++)offsets[c].push(raw[a+c]-reference[b+c]);
+  }
+ if(offsets.some(a=>!a.length))return invalid('HALSZONE_UNSICHER','Kein freier Beleuchtungsreferenzbereich');
+ const shift=offsets.map(a=>{a.sort((u,v)=>u-v);return a[a.length>>1];});
+ if(shift.some(d=>Math.abs(d)>19))return invalid('HALSZONE_UNSICHER','Globale Bild-/Lichtaenderung');
+ const delta=(x,y)=>{
+  if(x<roi.x0||x>=roi.x1||y<roi.y0||y>=roi.y1||!allowed(x,y))return null;
+  const p=y*W+x,a=p*4,b=p*3;
+  return Math.max(Math.abs(raw[a]-reference[b]-shift[0]),
+    Math.abs(raw[a+1]-reference[b+1]-shift[1]),Math.abs(raw[a+2]-reference[b+2]-shift[2]));
+ };
+ function slice(offset){
+  const x=anchor.x+ux*offset,y=anchor.y+uy*offset,radius=26,values=[];
+  for(let k=-radius;k<=radius;k++){
+   const xx=Math.round(x+px*k),yy=Math.round(y+py*k),d=delta(xx,yy);
+   if(d===null){values.push(false);continue;}
+   let supporting=0;
+   for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++){
+    const dd=delta(xx+i,yy+j);if(dd!==null&&dd>=27)supporting++;
+   }
+   values.push(d>=27&&supporting>=4);
+  }
+  let m=radius;
+  if(!values[m]){
+   const a=[];for(let i=m-3;i<=m+3;i++)if(values[i])a.push(i);
+   if(!a.length)return {w:0,clip:false,x,y,vx:px,vy:py,radius};
+   a.sort((u,v)=>Math.abs(u-radius)-Math.abs(v-radius));m=a[0];
+  }
+  let l=m,h=m;while(l>0&&values[l-1])l--;while(h<2*radius&&values[h+1])h++;
+  // Missing radial pixels around a detected run => invalid partial profile.
+  const test=(k)=>{const xx=Math.round(x+px*k),yy=Math.round(y+py*k);return delta(xx,yy)===null;};
+  const clip=l===0||h===2*radius||test(l-1-radius)||test(h+1-radius);
+  const upperLeft=py>=0,upper=upperLeft?m-l:h-m,edge=upperLeft?l:h;
+  const upperClipped=edge===(upperLeft?0:2*radius)||test((upperLeft?l-1:h+1)-radius);
+  return {w:h-l+1,clip,upper,upperClipped,x,y,vx:px,vy:py,radius};
+ }
+ const positions=[7,11,20].map(slice),[a,b,c]=positions;
+ if(a.w<4||b.w<4||c.w<6)return invalid('HALSZONE_UNSICHER','Kein zusammenhaengendes Profil an drei Proben',positions);
+ if(positions.some(p=>p.clip)){
+  // Projected top contour may remain observable when bed occludes the lower one.
+  // DO NOT turn this into a full-width/diameter claim.
+  if(positions.some(p=>p.upperClipped)||positions.some(p=>!Number.isFinite(p.upper)||p.upper<3))
+   return invalid('HALSZONE_TEILKONTUR','Auch freie Oberkante nicht sicher sichtbar',positions);
+  const topNear=a.upper,topFar=c.upper,shaped=topFar>=topNear+3&&topFar>topNear*1.22;
+  neckHistory.push({t,upper:topNear,type:'upper'});
+  while(neckHistory.length>25)neckHistory.shift();
+  let older=null;for(let k=neckHistory.length-1;k>=0;k--)if(neckHistory[k].type==='upper'&&t-neckHistory[k].t>=.55){older=neckHistory[k];break;}
+  const deltaUpper=older?topNear-older.upper:0;
+  const wider=older&&deltaUpper>=2&&topNear>older.upper*1.15;
+  const speedUpper=older?((deltaUpper*S)/(t-older.t)).toFixed(1):'';
+  return {state:wider?'HALSZONE_OBERKANTE_WEITET_SICH':shaped?'HALSUEBERGANG_OBERKANTE_KANDIDAT':'HALSZONE_OBERKANTE_SICHTBAR',
+   quality:'partial_upper',reason:'Nur freie Oberkante messbar, untere Kontur verdeckt',positions,
+   near_px:'',middle_px:'',far_px:'',upper_near_px:topNear*S,upper_far_px:topFar*S,growth_px_s:speedUpper};
+ }
+ if(Math.abs(a.w-b.w)>Math.max(13,a.w*.75))return invalid('HALSZONE_UNSICHER','Nahe Querschnitte widersprechen sich',positions);
+ neckHistory.push({t,near:a.w});while(neckHistory.length>25)neckHistory.shift();
+ let earlier=null;for(let k=neckHistory.length-1;k>=0;k--)if(neckHistory[k].near!==undefined&&t-neckHistory[k].t>=.55){earlier=neckHistory[k];break;}
+ const change=earlier?a.w-earlier.near:0;
+ const growth=earlier?(change/(t-earlier.t)*S).toFixed(1):'';
+ const widening=earlier&&change>=3&&a.w>earlier.near*1.15;
+ const taper=c.w>=a.w+4&&c.w>a.w*1.23;
+ return {state:widening?'HALSZONE_VERBREITERT_SICH':taper?'HALSUEBERGANG_KANDIDAT':'HALSZONE_SICHTBAR',
+ quality:'local',reason:'Lokale 2D-Kontur, kein Neck-Filled-Nachweis',
+ positions,near_px:a.w*S,middle_px:b.w*S,far_px:c.w*S,upper_near_px:a.upper*S,upper_far_px:c.upper*S,growth_px_s:growth};
+}
+
+function scan(){
+ const f=sample(),px=f.data;
+ const edge=edgeCircleEvidence(f);edgeLast=edge;
+ let variant='none',best=null,raw=null,contrastIssue='';
+ const cm=colorMask(f);
+ if(cm.contrast){
+  const selected=choose(components(cleanMask(cm.mask)));
+  if(selected){const rr=refineBody(selected);if(rr){best=rr;variant='markiert-kalibriert';raw=selected;}}
+ }else contrastIssue=cm.reason;
+ // Background difference for an uninflated start: contrast independent of yellow/red, prior photo required.
+ // Without nozzle anchor the largest background-change blob is NOT automatically accepted as a balloon.
+ if(!best&&reference&&anchor){
+  const mask=new Uint8Array(PIX),deltas=[[],[],[]];
+  for(let y=9;y<24;y+=3)for(let x=6;x<150;x+=15){
+   if(!allowed(x,y)||Math.hypot(anchor.x-x,anchor.y-y)<20)continue;
+   const p=y*W+x,a=p*4,b=p*3;for(let c=0;c<3;c++)deltas[c].push(px[a+c]-reference[b+c]);
+  }
+  const correction=deltas.map(a=>{a.sort((x,y)=>x-y);return a.length?a[Math.floor(a.length/2)]:0;});
+  for(let y=roi.y0;y<roi.y1;y++)for(let x=roi.x0;x<roi.x1;x++){
+   if(!allowed(x,y))continue;const p=y*W+x,a=p*4,b=p*3;
+   mask[p]=Math.max(...[0,1,2].map(c=>Math.abs(px[a+c]-reference[b+c]-correction[c])))>=24?1:0;
+  }
+  const blobs=components(cleanMask(mask),true);
+  // Use the independent edge center to PREFER a plausible attached body, never the wall.
+  const edgeMatches=edge?blobs.filter(o=>Math.hypot(o.cx-edge.x,o.cy-edge.y)<=Math.max(11,edge.r*.90)):[];
+  let selected=edgeMatches.length?edgeMatches.sort((a,b)=>(Math.hypot(a.cx-edge.x,a.cy-edge.y)*3-a.area*.012)-(Math.hypot(b.cx-edge.x,b.cy-edge.y)*3-b.area*.012))[0]:choose(blobs);
+  if(selected){const rr=refineBody(selected);if(rr){best=rr;raw=selected;variant=edgeMatches.length?'referenz+kantenzentrum':'referenz-differenz';}}
+ }
+ // Optic V0.9.3: bed/contact and object *presence* are independent observations.
+ // At least two consecutive, nozzle-directed, reference-changed edge sightings are
+ // required. This NEVER certifies a complete silhouette or an inflation target.
+ const nose=edge&&anchor&&neckDir?((edge.x-anchor.x)*neckDir.x+(edge.y-anchor.y)*neckDir.y):0;
+ const side=edge&&anchor&&neckDir?Math.abs(-(edge.x-anchor.x)*neckDir.y+(edge.y-anchor.y)*neckDir.x):1e4;
+ const edgeStrong=!!(edge&&anchorMode==='nozzle'&&reference&&nose>Math.max(7,edge.r*.42)&&
+    side<Math.max(9,edge.r*.95)&&edge.edgeSupport>=.50&&edge.refChange>=45);
+ if(edgeStrong){
+   const consistent=presencePrev&&Math.hypot(edge.x-presencePrev.x,edge.y-presencePrev.y)<Math.max(13,edge.r*.70)&&
+      Math.abs(edge.r-presencePrev.r)<Math.max(10,edge.r*.55);
+   presenceRuns=consistent?Math.min(100,presenceRuns+1):1;
+   presencePrev={x:edge.x,y:edge.y,r:edge.r};
+ }else{presenceRuns=0;presencePrev=null;}
+ const presenceConfirmed=edgeStrong&&presenceRuns>=2;
+ const conflict=!!(edge&&best&&Math.hypot(edge.x-best.cx,edge.y-best.cy)>Math.max(11,edge.r*.70));
+ const displayMask=new Uint8Array(PIX);
+ // Neither a huge bed/blob nor the wall may be painted as balloon. Clip any
+ // selected mask to the *independent* local edge candidate AND allowed region.
+ // This is a visible intersection, NOT an inferred full contour.
+ if(edgeStrong&&best&&!conflict){for(const p of best.members){
+   const x=p%W,y=(p/W)|0;
+   if(allowed(x,y)&&(x-edge.x)**2+(y-edge.y)**2<=(edge.r*.98)**2)displayMask[p]=1;
+ }}
+ const t=(performance.now()-startTime)/1000;
+ let state='BALLON_NICHT_ERKANNT',quality='uncertain',speed='',partial=false,reason='';
+ if(best){
+  // Never infer a complete body if clipping or bed intersection occurs, even when a core is visible.
+  const touches=best.x0<=roi.x0+3||best.x1>=roi.x1-4||best.y0<=roi.y0+3||best.y1>=roi.y1-4;
+  let bedTouch=false;if(bed)for(const p of best.members){const x=p%W,y=(p/W)|0;if(y>=bedY(x)-5){bedTouch=true;break;}}
+  const displacement=previous?Math.hypot(best.cx-previous.x,best.cy-previous.y):0;
+  const jump=!!previous&&displacement>Math.max(13,best.coreRadius*.65);
+  const rawLeak=raw&&raw.area>best.area*1.28;
+  partial=touches||bedTouch||rawLeak;
+  if(conflict){state='KANTEN_MASKEN_KONFLIKT_UNSICHER';reason='unabhaengige_kontur_widerspricht_maske';history=[];}
+  else if(jump){state='SPRUNG_UNSICHER';reason='track_jump';history=[];}
+  else if(partial){state='BALLON_TEILKONTUR_UNSICHER';reason=touches?'bildbereich/rand':bedTouch?'bettkontakt':'zusammenhaengende_fremdflaeche';history=[];}
+  else if(!bed){state='AUFBAU_UNKALIBRIERT';reason='bettgrenze_fehlt';history=[];}
+  else {state='BALLONKANDIDAT';quality='ok';}
+  // In AUTO mode a foreground centroid may be on the bed; never learn it as balloon position.
+  if(anchorMode==='nozzle'){
+    if(edgeStrong){previous={x:edge.x,y:edge.y};missCount=0;}
+    else if(++missCount>4)previous=null;
+  }else if(!jump){previous={x:best.cx,y:best.cy};missCount=0;}
+  if(quality==='ok'){
+   history.push({t,area:best.area});while(history.length>14)history.shift();
+   const past=history.find(z=>t-z.t>=.6);
+   if(past){const delta=best.area-past.area;speed=(delta/(t-past.t)).toFixed(1);if(delta>Math.max(40,past.area*.1))state='OPTISCHES_WACHSTUM';}
+  }
+ }else{history=[];missCount++;if(missCount>8)previous=null;state=edge?'KANTENKANDIDAT_OHNE_MASKE_UNSICHER':(anchorMode==='nozzle'&&reference?'NOCH_KEIN_BALLONKANDIDAT':(contrastIssue||'BALLON_NICHT_ERKANNT'));}
+ // Body presence can be established when the bed hides the lower silhouette,
+ // but measured area, neck width and growth remain separately gated.
+ const geometryStatus=state;
+ // Reject a color/bed mask when the independent edge and the blob disagree.
+ // A conflicting mask is NEVER promoted to a confirmed balloon.
+ const presenceVerified=presenceConfirmed&&!conflict;
+ // The old whole-body mask has not been validated with manual ground truth.
+ // In AUTO mode it may corroborate *presence*, not release a body area.
+ if(anchorMode==='nozzle'&&quality==='ok'){
+   state=presenceVerified?'BALLON_ERKANNT_KONTURPLAUSIBEL':'MASKE_OHNE_KONTURNACHWEIS';
+   quality=presenceVerified?'presence':'uncertain';history=[];
+ }
+ if(presenceVerified&&quality!=='ok'){
+   state=conflict?'BALLON_ERKANNT_MASKE_VERWORFEN':
+      (edge.partial||partial?'BALLON_ERKANNT_TEILKONTUR':'BALLON_ERKANNT_KANTENBASIERT');
+   quality='presence';
+   reason=conflict?'Bett-/Wandmaske widerspricht Kontur; Maske ignoriert':
+     (edge.partial||partial?'Unterseite/Rand unsicher, keine Größenmessung':'Kantenkandidat bestätigt; keine sichere Flächenmessung');
+ }else if(edgeStrong&&!presenceVerified){
+   state='BALLON_ANWESENHEIT_IN_PRUEFUNG';quality='uncertain';
+ }
+ if(edge){const movement=edgePrev?Math.hypot(edge.x-edgePrev.x,edge.y-edgePrev.y)*S:null;edgeMetrics.textContent=`Kantenkandidat: Mittelpunkt ${Math.round(edge.x*S)},${Math.round(edge.y*S)} px; r~${Math.round(edge.r*S)} px (KEIN echter Durchmesser); Randabdeckung ${(edge.edgeSupport*100).toFixed(0)}%; Referenzdelta ${edge.refChange.toFixed(0)}; ${edge.partial?'TEILKONTUR '+edge.reason:'Kontur nicht unabhängig vermessen'}; Positionswechsel ${movement===null?'–':movement.toFixed(1)+' px'}.` ;edgePrev=edge;}
+ else {edgeMetrics.textContent='Kantenkandidat: keiner / Kontrast oder Referenz ungenügend.';edgePrev=null;}
+ // Anchor the neck observer to the independent connected candidate, never to
+ // a bed-dominated foreground centroid. Neck QA itself remains unchanged.
+ const neckBody=edgeStrong?{cx:edge.x,cy:edge.y}:best;
+ const neck=neckObserve(f,neckBody,t);neckLast=neck;
+ const entry={time_s:t.toFixed(3),state,quality,mode:variant,area_px2:best?best.area:'',valid_area_px2:quality==='ok'&&best?best.area:'',center_x:best?best.cx.toFixed(1):'',center_y:best?best.cy.toFixed(1):'',growth_px2_s:speed,reason,bed_partial:partial?1:0,bed_enabled:bed?1:0,roi:`${roi.x0},${roi.y0},${roi.x1},${roi.y1}`,
+ frame_received_epoch_ms:Date.now(),neck_state:neck.state,neck_quality:neck.quality,neck_reason:neck.reason,neck_near_px:neck.near_px,neck_middle_px:neck.middle_px,neck_far_px:neck.far_px,neck_upper_near_px:neck.upper_near_px,neck_upper_far_px:neck.upper_far_px,neck_growth_px_s:neck.growth_px_s,edge_candidate:edge?1:0,edge_center_x_px:edge?(edge.x*S).toFixed(1):'',edge_center_y_px:edge?(edge.y*S).toFixed(1):'',edge_radius_candidate_px:edge?(edge.r*S).toFixed(1):'',edge_support:edge?edge.edgeSupport.toFixed(3):'',edge_ref_delta:edge?edge.refChange.toFixed(1):'', edge_partial:edge?.partial?1:0,edge_conflict:conflict?1:0,
+ balloon_presence:presenceVerified?1:0,edge_nozzle_evidence:edgeStrong?1:0,geometry_state:geometryStatus,visible_mask_px2:displayMask.reduce((n,v)=>n+v,0)};
+ log.push(entry);if(log.length>12000)log.shift();cachedMask=displayMask;prevCandidate=anchorMode==='nozzle'?null:best;cachedQuality=quality;
+ draw(f,displayMask,prevCandidate,quality);notify(state,quality);
+ metrics.textContent=`${t.toFixed(1)} s | Ballon: ${presenceVerified?'erkannt':edgeStrong?'Anwesenheit prüfen':'nicht bestätigt'} | Geometrie: ${quality==='ok'?'Teilkontur-/Bett-QA bestanden':'NICHT sicher messbar'} | Untergrund: ${conflict?'falsche Flächenmaske verworfen':partial?'Bettkontakt/Teilkontur':'kein bestätigter Konflikt'} | ${log.length} Werte`;
+ neckStatus.textContent='Halszone: '+neck.state+(neck.quality==='local'?' (lokale Beobachtung)':neck.quality==='partial_upper'?' (nur Oberkante)':' (unsicher)');
+ neckStatus.style.color=neck.quality==='local'?'#8aefb2':'#ffd38e';
+ neckMetrics.textContent=neck.quality==='partial_upper'?`Nur freie Oberkante: ${neck.upper_near_px} px nahe Anschluss, ${neck.upper_far_px} px koerperseitig, Trend: ${neck.growth_px_s||'–'} px/s. Unterseite unbekannt.`:neck.quality==='local'?`Nah: ${neck.near_px} px | Mitte: ${neck.middle_px} px | koerperseitig: ${neck.far_px} px | Aenderungsrate: ${neck.growth_px_s||'–'} px/s`:`Kein gueltiges Halsprofil: ${neck.reason}`;
+ // Explicit QA bridge for reproducible Chromium tests; never actuates anything.
+ window.LINA_OBSERVER_QA={state,quality,area:best?.area||0,variant,reason,partial,balloon_presence:presenceVerified,edge_nozzle_evidence:edgeStrong,geometry_state:geometryStatus,visible_mask_px2:entry.visible_mask_px2,center:edgeStrong?{x:edge.x,y:edge.y}:(best?{x:best.cx,y:best.cy}:null),edge:edge?{center_x_px:edge.x*S,center_y_px:edge.y*S,radius_candidate_px:edge.r*S,support:edge.edgeSupport,reference_delta:edge.refChange,partial:edge.partial,conflict}:null,neck:{state:neck.state,quality:neck.quality,near_px:neck.near_px,far_px:neck.far_px,upper_near_px:neck.upper_near_px,upper_far_px:neck.upper_far_px,reason:neck.reason,probes:neck.positions?.map(p=>({w:p.w,clip:p.clip,upper:p.upper,upperClipped:p.upperClipped,x:p.x,y:p.y}))}};
+}
+function begin(){if(!anchor){notify('Bitte Anschluss (AUTO) oder Ballonkörper (Test) markieren.');return;}if(!reference&&!bgRgb){notify('Bitte einmal die Wand markieren oder den leeren Hintergrund speichern.');return;}
+ if(preview.naturalWidth!==640){notify('Zuerst das Livebild starten.');return;}
+ if(previewTimer){clearInterval(previewTimer);previewTimer=null;}
+ startTime=performance.now();history=[];previous=null;cachedMask=null;prevCandidate=null;pickMode=null;
+ try{scan();timer=setInterval(()=>{try{scan();}catch(e){pause();notify('Observer gestoppt: '+e.message);}},PERIOD);controls();}catch(e){notify('Start fehlgeschlagen: '+e.message);}
+}
+bedBtn.addEventListener('click',()=>enter('bed'));
+bgBtn.addEventListener('click',()=>enter('bg'));
+nozzleBtn.addEventListener('click',()=>enter('nozzle'));
+neckDirection.addEventListener('click',()=>{if(!anchor||anchorMode!=='nozzle'){notify('Zuerst Anschluss markieren.');return;}enter('neckDir');});
+bedReset.addEventListener('click',()=>{pause();bed=null;bedFirst=null;clearTracking();notify('Bettgrenze entfernt. Bett kann jetzt wieder erkannt werden.');draw();controls();});
+roiBtn.addEventListener('click',()=>enter('roi'));anchorBtn.addEventListener('click',()=>enter('anchor'));
+reset.addEventListener('click',()=>{pause();roi={x0:5,y0:6,x1:155,y1:114};notify('Bereich zurückgesetzt. Ballon erneut markieren.');anchor=null;draw();controls();});
+cal.addEventListener('click',background);start.addEventListener('click',begin);
+stop.addEventListener('click',()=>{pause();notify('Erkennung gestoppt. CSV kann gespeichert werden.');});
+canvas.addEventListener('pointerdown',e=>{if(!pickMode)return;e.preventDefault();try{canvas.setPointerCapture(e.pointerId);}catch{};dragStart=coords(e);dragEnd=dragStart;draw();});
+canvas.addEventListener('pointermove',e=>{if(pickMode!=='roi'||!dragStart)return;e.preventDefault();dragEnd=coords(e);draw();});
+canvas.addEventListener('pointerup',e=>{if(!pickMode||!dragStart)return;e.preventDefault();const pos=coords(e);
+ if(pickMode==='bed'){
+   if(!bedFirst){bedFirst=pos;dragStart=dragEnd=null;notify('Bettkante: zweiten Punkt RECHTS setzen.');draw();return;}
+   if(Math.abs(pos.x-bedFirst.x)<40){notify('Bettkante braucht zwei deutlich getrennte Punkte links und rechts.');dragStart=dragEnd=null;draw();return;}
+   bed=bedFirst.x<pos.x?{a:bedFirst,b:pos}:{a:pos,b:bedFirst};bedFirst=null;clearTracking();
+   if(anchor&&!allowed(anchor.x,anchor.y)){anchor=null;anchorRgb=null;}
+   notify('Bett unterhalb der roten Linie ausgeblendet. Jetzt Ballon markieren.','ok');
+ }
+ else if(pickMode==='bg'){if(!allowed(pos.x,pos.y)){notify('Wandpunkt muss oberhalb der Bettgrenze liegen.');dragStart=dragEnd=null;draw();return;}try{bgRgb=pixelColor(sample(),pos.x,pos.y);clearTracking();notify('Freier Wandbereich gespeichert. Jetzt Ballon markieren.','ok');}catch(e){notify(e.message);return;}}
+ else if(pickMode==='nozzle'){if(!allowed(pos.x,pos.y)){notify('Anschluss muss oberhalb der Bettgrenze liegen.');dragStart=dragEnd=null;draw();return;}anchor={x:pos.x,y:pos.y};anchorRgb=null;anchorMode='nozzle';neckDir=null;clearTracking();notify('Anschluss gespeichert. Jetzt vor dem Füllen den leeren Hintergrund speichern.','ok');}
+ else if(pickMode==='neckDir'){
+ const dx=pos.x-anchor.x,dy=pos.y-anchor.y,l=Math.hypot(dx,dy);
+ if(l<12){notify('Richtungspunkt mindestens 48 Bildpixel vom Anschluss entfernt setzen.');dragStart=dragEnd=null;draw();return;}
+ neckDir={x:dx/l,y:dy/l};clearTracking();notify('Halsrichtung gespeichert – feste Achse auch bei Bewegungen des Ballons.','ok');
+ }
+ else if(pickMode==='anchor'){anchorMode='balloon';
+   if(!allowed(pos.x,pos.y)){notify('Diese Position liegt im ausgeblendeten Bett. Bitte auf den Ballon OBERHALB der roten Linie tippen.');dragStart=dragEnd=null;draw();return;}
+   anchor={x:pos.x,y:pos.y};neckDir=null;try{anchorRgb=pixelColor(sample(),anchor.x,anchor.y);}catch(e){notify(e.message);return;}
+   clearTracking();notify(`Ballonposition bei ${pos.x*4}, ${pos.y*4} px gespeichert. Jetzt Erkennung starten.`,'ok');
+ }
+ else{const a=dragStart,b=pos;const r={x0:Math.min(a.x,b.x),y0:Math.min(a.y,b.y),x1:Math.max(a.x,b.x)+1,y1:Math.max(a.y,b.y)+1};
+  if(r.x1-r.x0<20||r.y1-r.y0<20){notify('Rechteck zu klein. Bitte größeren Bereich zeichnen.');dragStart=dragEnd=null;draw();return;}
+  roi=r;if(anchor&&(anchor.x<roi.x0||anchor.x>=roi.x1||anchor.y<roi.y0||anchor.y>=roi.y1))anchor=null;
+  notify('Bildbereich gespeichert. Jetzt Ballon im Bild markieren.','ok');}
+ pickMode=null;dragStart=dragEnd=null;help.textContent='Bettkante, Bereich und Ballonposition können jederzeit neu gewählt werden. Die Erkennung pausiert während der Auswahl.';draw();controls();});
+canvas.addEventListener('pointercancel',()=>{dragStart=dragEnd=null;draw();});
+csv.addEventListener('click',()=>{if(!log.length)return; const cols=['time_s','state','quality','mode','area_px2','valid_area_px2','reason','center_x','center_y','growth_px2_s','bed_partial','bed_enabled','roi','frame_received_epoch_ms','neck_state','neck_quality','neck_reason','neck_near_px','neck_middle_px','neck_far_px','neck_upper_near_px','neck_growth_px_s','edge_candidate','edge_center_x_px','edge_center_y_px','edge_radius_candidate_px','edge_support','edge_ref_delta','edge_partial','edge_conflict','balloon_presence','edge_nozzle_evidence','geometry_state','visible_mask_px2'];
+ const lines=[cols.join(';'),...log.map(o=>cols.map(k=>o[k]??'').join(';'))];const data=new Blob([lines.join('\n')+'\n'],{type:'text/csv;charset=utf-8'});
+ const u=URL.createObjectURL(data),a=document.createElement('a');a.href=u;a.download='LINA_P4_Observer_V093_'+new Date().toISOString().replace(/[:.]/g,'-')+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);});
+byId('previewStop').addEventListener('click',()=>{pause();anchor=null;anchorRgb=null;bgRgb=null;reference=null;controls();notify('Livebild beendet. Neu kalibrieren.');});
+previewTimer=setInterval(()=>{if(!timer)try{draw();}catch{}},220);
+window.addEventListener('pagehide',()=>{pause();if(previewTimer)clearInterval(previewTimer);});controls();
+})();
+</script>
+
+</main>
+<script>
+(() => {
+'use strict';
+const byId = id => document.getElementById(id);
+const cam = byId('cam'), res = byId('res'), img = byId('preview');
+const startView = byId('previewStart'), stopView = byId('previewStop');
+const startRec = byId('recStart'), stopRec = byId('recStop');
+const state = byId('state'), stats = byId('stats'), area = byId('downloadArea');
+const link = byId('downloadLink'), info = byId('fileInfo');
+let cameras = [], previewActive = false, rec = null, recStartAt = 0;
+let canvas = null, ctx = null, frameStream = null, rafId = 0, lastPaint = 0, paints = 0;
+let chunks = [], url = null, selected = null, maxTimer = null, statsTimer = null;
+let generation = 0, currentObject = null, leaving = false;
+function setState(s, cls=''){state.textContent=s;state.className=cls;}
+function buttons(){startView.disabled=previewActive || !!rec;stopView.disabled=!previewActive || !!rec;
+  startRec.disabled=!previewActive || !!rec;stopRec.disabled=!rec;cam.disabled=previewActive;res.disabled=previewActive;}
+function safeError(e){return (e && e.message)?e.message:String(e);}
+function cleanupDownload(){if(url){URL.revokeObjectURL(url);url=null;}area.hidden=true;link.removeAttribute('href');}
+function selectResolution(){const c=cameras.find(x=>String(x.id)===cam.value);res.replaceChildren();
+  if(!c)return; const rs=(c.resolutions||[]);
+  rs.forEach(r=>{const o=new Option(`${r.width} × ${r.height}`,String(r.index));res.add(o);});
+  const native=rs.find(r=>r.width===640&&r.height===480);
+  if(native)res.value=String(native.index);
+}
+async function init(){
+  try{const resp=await fetch('/api/cameras',{cache:'no-store'});if(!resp.ok)throw Error('Kameraliste HTTP '+resp.status);
+    const data=await resp.json();cameras=Array.isArray(data.cameras)?data.cameras:[];
+    if(!cameras.length)throw Error('Keine USB-Kamera gefunden. Kamera und P4 prüfen.');
+    cam.replaceChildren();cameras.forEach(c=>cam.add(new Option('USB-Kamera '+c.id,String(c.id))));
+    cam.addEventListener('change',selectResolution);selectResolution();
+    setState('Kamera erkannt. Bitte Livebild starten.','good');buttons();
+  }catch(e){setState('Keine Kamera verfügbar: '+safeError(e),'error');startView.disabled=true;}
+}
+function selectedCamera(){const c=cameras.find(x=>String(x.id)===cam.value),r=c?.resolutions?.find(x=>String(x.index)===res.value);
+  if(!c||!r)throw Error('Kamera/Auflösung nicht ausgewählt.');
+  const id=Number(c.id);if(!Number.isInteger(id)||id<0||id>9)throw Error('Ungültige Kamera-ID.');
+  return {id:String(id), width:Number(r.width),height:Number(r.height),index:Number(r.index)};
+}
+async function postJson(path, body){const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify(body),cache:'no-store'});if(!response.ok)throw Error(`${path}: HTTP ${response.status}`);return response;}
+startView.addEventListener('click',async()=>{
+  startView.disabled=true;const thisGeneration=++generation;
+  try{selected=selectedCamera();setState('Kamera wird aktiviert …');
+    // Preserve exact key order expected by the existing P4 sscanf parser.
+    await postJson('/api/active',{id:selected.id,resolution:{width:selected.width,height:selected.height,index:selected.index}});
+    if(thisGeneration!==generation)return;
+    img.src='/api/stream/'+selected.id+'?t='+Date.now();
+    previewActive=true;setState('Livebild gestartet. Bewegungstest möglich.','good');buttons();
+  }catch(e){previewActive=false;setState('Livebild konnte nicht starten: '+safeError(e),'error');buttons();}
+});
+function stopPreview(){if(rec)stopRecording();++generation;
+  if(!previewActive)return;
+  previewActive=false;img.removeAttribute('src');img.src='';
+  if(selected){const id=selected.id;postJson('/api/deactivate',{id}).catch(()=>{});}
+  setState('Livebild beendet.','');buttons();
+}
+stopView.addEventListener('click',stopPreview);
+img.addEventListener('error',()=>{if(previewActive){setState('Kamerastream unterbrochen. Prüfe Verbindung/USB.','error');if(rec)stopRecording();}});
+function paint(now){if(!rec)return;
+  rafId=requestAnimationFrame(paint);
+  if(now-lastPaint<1000/30)return;
+  lastPaint=now;
+  if(!img.naturalWidth || !img.naturalHeight || !ctx)return;
+  try{ctx.drawImage(img,0,0,canvas.width,canvas.height);paints++;}
+  catch(e){setState('Bild kann nicht gezeichnet werden: '+safeError(e),'error');stopRecording();}
+}
+function chooseMime(){if(!window.MediaRecorder)return null;
+  const choices=['video/webm;codecs=vp8','video/webm;codecs=vp9','video/webm'];
+  return choices.find(m=>MediaRecorder.isTypeSupported(m))||null;
+}
+function filename(mime){const dt=new Date();const date=`${dt.getFullYear()}-${String(dt.getMonth()+1).padStart(2,'0')}-${String(dt.getDate()).padStart(2,'0')}_${String(dt.getHours()).padStart(2,'0')}-${String(dt.getMinutes()).padStart(2,'0')}-${String(dt.getSeconds()).padStart(2,'0')}`;
+  return `LINA_P4_${date}_${selected.width}x${selected.height}.${mime.includes('webm')?'webm':'mp4'}`;
+}
+startRec.addEventListener('click',()=>{
+  cleanupDownload();
+  if(!previewActive || !selected)return setState('Zuerst Livebild starten.','warn');
+  if(!img.naturalWidth)return setState('Noch kein Kamerabild empfangen. Vorschau prüfen.','warn');
+  const mime=chooseMime();if(!mime)return setState('Dieser Browser unterstützt keine WebM-Aufzeichnung. Chrome auf PC oder Android verwenden.','error');
+  try{
+    canvas=document.createElement('canvas');canvas.width=selected.width;canvas.height=selected.height;
+    ctx=canvas.getContext('2d',{alpha:false});if(!ctx)throw Error('Canvas nicht verfügbar');
+    ctx.drawImage(img,0,0,canvas.width,canvas.height);
+    if(!canvas.captureStream)throw Error('Canvas-Aufnahme im Browser nicht verfügbar');
+    frameStream=canvas.captureStream(30);
+    chunks=[];paints=0;lastPaint=0;
+    const br=(canvas.width*canvas.height>640*480)?4000000:2200000;
+    const recorder=new MediaRecorder(frameStream,{mimeType:mime,videoBitsPerSecond:br});
+    rec=recorder;recStartAt=performance.now();
+    recorder.addEventListener('dataavailable',ev=>{if(ev.data && ev.data.size)chunks.push(ev.data);});
+    recorder.addEventListener('error',e=>{setState('Aufnahmefehler: '+safeError(e.error||e),'error');stopRecording();});
+    recorder.addEventListener('stop',()=>{
+      const duration=Math.max(0,(performance.now()-recStartAt)/1000);
+      if(frameStream){frameStream.getTracks().forEach(t=>t.stop());frameStream=null;}
+      cancelAnimationFrame(rafId);rafId=0;clearTimeout(maxTimer);clearInterval(statsTimer);
+      const data=new Blob(chunks,{type:mime});chunks=[];rec=null;ctx=null;canvas=null;
+      if(data.size<500){setState('Keine gültige Videodatei entstanden. Erneut versuchen.','error');buttons();return;}
+      url=URL.createObjectURL(data);link.href=url;link.download=filename(mime);
+      info.textContent=`${Math.round(data.size/1024)} KiB · ${duration.toFixed(1)} s · ${selected.width}×${selected.height} · Browseraufnahme, Kamera-FPS nicht gemessen`;
+      area.hidden=false;setState('Aufnahme fertig. Jetzt „Video speichern“ auswählen.','good');buttons();
+    });
+    recorder.start(1000);
+    rafId=requestAnimationFrame(paint);
+    maxTimer=setTimeout(()=>{if(rec){setState('60-Sekunden-Limit erreicht, Aufnahme wird beendet.','warn');stopRecording();}},60000);
+    statsTimer=setInterval(()=>{if(rec){const seconds=(performance.now()-recStartAt)/1000;
+      stats.textContent=`Aufnahme ${seconds.toFixed(1)} s / 60 s · Canvas-Aktualisierungen: ${paints} (keine Kamerabildrate)`;}},500);
+    setState('● Aufnahme läuft – Tab geöffnet lassen.','good');buttons();
+  }catch(e){if(frameStream){frameStream.getTracks().forEach(t=>t.stop());frameStream=null;}
+    rec=null;ctx=null;canvas=null;cancelAnimationFrame(rafId);clearTimeout(maxTimer);clearInterval(statsTimer);
+    setState('Aufnahme konnte nicht starten: '+safeError(e),'error');buttons();}
+});
+function stopRecording(){if(!rec)return;
+  const recorder=rec;
+  if(recorder.state!=='inactive'){
+    setState('Aufnahme wird abgeschlossen …');
+    try{recorder.stop();}catch(e){setState('Stopp fehlgeschlagen: '+safeError(e),'error');}
+  }
+  stopRec.disabled=true;startRec.disabled=true;
+}
+stopRec.addEventListener('click',stopRecording);
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden && rec){setState('Tab wurde verborgen: Aufnahme wird sicher beendet.','warn');stopRecording();}
+});
+window.addEventListener('beforeunload',e=>{if(rec){e.preventDefault();e.returnValue='';}});
+window.addEventListener('pagehide',()=>{leaving=true;if(rec)stopRecording();if(previewActive)stopPreview();if(url)URL.revokeObjectURL(url);});
+window.addEventListener('pageshow',()=>{if(leaving)location.reload();});
+buttons();init();
+})();
+</script></body></html>

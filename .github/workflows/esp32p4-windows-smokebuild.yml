@@ -1,19 +1,15 @@
-name: ESP32-P4 / ESP-IDF 6.1 Windows Smoke Build
+name: LINA P4 V01 / ESP-IDF 6.1 Windows Cross-Build
 
 # Deliberately manual-only: no automatic paid runner minutes on pushes.
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/esp32p4-windows-smokebuild.yml'
 
 permissions:
   contents: read
 
 jobs:
   esp32p4-smoke:
-    name: ESP32-P4 toolchain validation (no flash)
+    name: LINA P4 V01 compilation and configuration checks
     runs-on: windows-latest
     timeout-minutes: 50
     steps:
@@ -30,7 +26,7 @@ jobs:
 
       # Avoid the broken EIM PowerShell activation helper. ESP-IDF's own
       # export.bat prepares tool paths in this cmd process instead.
-      - name: Verify installation and build a clean ESP32-P4 example
+      - name: Verify installation and build LINA P4 V01
         shell: cmd
         run: |
           @echo off
@@ -60,26 +56,27 @@ jobs:
           if errorlevel 1 exit /b 1
           python "%IDF_PATH%\tools\idf.py" --version
           if errorlevel 1 exit /b 1
-          if not exist "%IDF_PATH%\examples\get-started\hello_world\CMakeLists.txt" exit /b 1
-          python "%IDF_PATH%\tools\idf.py" -C "%IDF_PATH%\examples\get-started\hello_world" set-target esp32p4
+          python .github\scripts\build_lina_p4.py
           if errorlevel 1 exit /b 1
-          python "%IDF_PATH%\tools\idf.py" -C "%IDF_PATH%\examples\get-started\hello_world" build
-          if errorlevel 1 exit /b 1
-          if not exist "%IDF_PATH%\examples\get-started\hello_world\build\hello_world.bin" (
-            echo ESP32-P4 application binary missing after build
-            exit /b 1
-          )
-          if not exist p4-test-output mkdir p4-test-output
-          copy /Y "%IDF_PATH%\examples\get-started\hello_world\build\hello_world.bin" p4-test-output\hello_world.bin
-          if errorlevel 1 exit /b 1
-          certutil -hashfile p4-test-output\hello_world.bin SHA256
-          if errorlevel 1 exit /b 1
-          echo ESP32-P4 SMOKE BUILD SUCCESS - TEST FIRMWARE ONLY; NO FLASH
 
-      - name: Preserve test firmware only if build succeeded
+      - name: Preserve build logs and configuration checks
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: esp32p4-idf61-hello-world-test-only
-          path: p4-test-output/hello_world.bin
+          name: lina-p4-v01-build-report
+          path: |
+            p4-test-output/build.log
+            p4-test-output/build-report.json
+            p4-test-output/dependencies.lock
+            p4-test-output/sdkconfig.diff
+            p4-test-output/warnings.txt
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Preserve validated test binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: lina-p4-v01-test-only-do-not-flash
+          path: p4-test-output/lina_p4_basis.bin
           if-no-files-found: error
           retention-days: 3

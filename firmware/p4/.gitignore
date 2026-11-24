@@ -1,0 +1,10 @@
+# Never commit runtime credentials or generated files
+sdkconfig
+sdkconfig.old
+build/
+*.log
+.env
+.env.*
+*.pem
+*.key
+# Keep sdkconfig.cloud-example tracked; it contains placeholders only.
