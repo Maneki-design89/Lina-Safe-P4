@@ -1,0 +1,52 @@
+name: ESP32-P4 / ESP-IDF 6.1 Windows Smoke Build
+
+# Deliberately manual-only: no automatic paid runner minutes on pushes.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  esp32p4-smoke:
+    name: ESP32-P4 toolchain validation (no flash)
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ESP-IDF 6.1 and required toolchain
+        uses: espressif/install-esp-idf-action@v1
+        with:
+          version: "v6.1"
+
+      - name: Verify installation and build a clean ESP32-P4 example
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:IDF_PATH) { throw 'IDF_PATH missing after setup' }
+          $sample = Join-Path $env:IDF_PATH 'examples/get-started/hello_world'
+          if (-not (Test-Path (Join-Path $sample 'CMakeLists.txt'))) {
+            throw "ESP-IDF hello_world example not found: $sample"
+          }
+          idf.py --version
+          if ($LASTEXITCODE -ne 0) { throw 'idf.py --version failed' }
+          idf.py -C "$sample" set-target esp32p4
+          if ($LASTEXITCODE -ne 0) { throw 'esp32p4 set-target failed' }
+          idf.py -C "$sample" build
+          if ($LASTEXITCODE -ne 0) { throw 'ESP32-P4 example build failed' }
+          $bin = Join-Path $sample 'build/hello_world.bin'
+          if (-not (Test-Path $bin)) { throw "No application binary: $bin" }
+          New-Item -ItemType Directory -Force -Path 'p4-test-output' | Out-Null
+          Copy-Item $bin 'p4-test-output/hello_world.bin'
+          Get-FileHash 'p4-test-output/hello_world.bin' -Algorithm SHA256 | Format-List
+          Write-Host 'ESP32-P4 TEST BUILD SUCCESS - NOT LINA FIRMWARE; NO HARDWARE FLASH'
+
+      - name: Preserve test firmware only if build succeeded
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32p4-idf61-hello-world-test-only
+          path: p4-test-output/hello_world.bin
+          if-no-files-found: error
+          retention-days: 3
