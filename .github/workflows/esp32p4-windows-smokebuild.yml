@@ -3,6 +3,10 @@ name: ESP32-P4 / ESP-IDF 6.1 Windows Smoke Build
 # Deliberately manual-only: no automatic paid runner minutes on pushes.
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/esp32p4-windows-smokebuild.yml'
 
 permissions:
   contents: read
