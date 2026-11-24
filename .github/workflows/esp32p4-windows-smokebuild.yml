@@ -20,32 +20,46 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # EIM currently completes installation but its PowerShell deactivation
+      # script can exit 1 ("-e" ambiguous). Validate the actual toolchain below.
       - name: Install ESP-IDF 6.1 and required toolchain
         uses: espressif/install-esp-idf-action@v1
+        continue-on-error: true
         with:
           version: "v6.1"
 
+      # Avoid the broken EIM PowerShell activation helper. ESP-IDF's own
+      # export.bat prepares tool paths in this cmd process instead.
       - name: Verify installation and build a clean ESP32-P4 example
-        shell: pwsh
+        shell: cmd
         run: |
-          $ErrorActionPreference = 'Stop'
-          if (-not $env:IDF_PATH) { throw 'IDF_PATH missing after setup' }
-          $sample = Join-Path $env:IDF_PATH 'examples/get-started/hello_world'
-          if (-not (Test-Path (Join-Path $sample 'CMakeLists.txt'))) {
-            throw "ESP-IDF hello_world example not found: $sample"
-          }
-          idf.py --version
-          if ($LASTEXITCODE -ne 0) { throw 'idf.py --version failed' }
-          idf.py -C "$sample" set-target esp32p4
-          if ($LASTEXITCODE -ne 0) { throw 'esp32p4 set-target failed' }
-          idf.py -C "$sample" build
-          if ($LASTEXITCODE -ne 0) { throw 'ESP32-P4 example build failed' }
-          $bin = Join-Path $sample 'build/hello_world.bin'
-          if (-not (Test-Path $bin)) { throw "No application binary: $bin" }
-          New-Item -ItemType Directory -Force -Path 'p4-test-output' | Out-Null
-          Copy-Item $bin 'p4-test-output/hello_world.bin'
-          Get-FileHash 'p4-test-output/hello_world.bin' -Algorithm SHA256 | Format-List
-          Write-Host 'ESP32-P4 TEST BUILD SUCCESS - NOT LINA FIRMWARE; NO HARDWARE FLASH'
+          @echo off
+          set "IDF_PATH=C:\esp\idf\v6.1\esp-idf"
+          set "IDF_TOOLS_PATH=C:\esp"
+          if not exist "%IDF_PATH%\tools\idf.py" (
+            echo ESP-IDF v6.1 was not installed at the expected path
+            exit /b 1
+          )
+          if not exist "%IDF_PATH%\export.bat" exit /b 1
+          call "%IDF_PATH%\export.bat"
+          if errorlevel 1 exit /b 1
+          python "%IDF_PATH%\tools\idf.py" --version
+          if errorlevel 1 exit /b 1
+          if not exist "%IDF_PATH%\examples\get-started\hello_world\CMakeLists.txt" exit /b 1
+          python "%IDF_PATH%\tools\idf.py" -C "%IDF_PATH%\examples\get-started\hello_world" set-target esp32p4
+          if errorlevel 1 exit /b 1
+          python "%IDF_PATH%\tools\idf.py" -C "%IDF_PATH%\examples\get-started\hello_world" build
+          if errorlevel 1 exit /b 1
+          if not exist "%IDF_PATH%\examples\get-started\hello_world\build\hello_world.bin" (
+            echo ESP32-P4 application binary missing after build
+            exit /b 1
+          )
+          if not exist p4-test-output mkdir p4-test-output
+          copy /Y "%IDF_PATH%\examples\get-started\hello_world\build\hello_world.bin" p4-test-output\hello_world.bin
+          if errorlevel 1 exit /b 1
+          certutil -hashfile p4-test-output\hello_world.bin SHA256
+          if errorlevel 1 exit /b 1
+          echo ESP32-P4 SMOKE BUILD SUCCESS - TEST FIRMWARE ONLY; NO FLASH
 
       - name: Preserve test firmware only if build succeeded
         uses: actions/upload-artifact@v4
