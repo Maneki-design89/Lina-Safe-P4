@@ -1,4 +1,4 @@
-name: LINA P4 V01 / ESP-IDF 6.1 Windows Cross-Build
+name: LINA P4 Frame Diagnostics / ESP-IDF 6.1 Windows Cross-Build
 
 # Deliberately manual-only: no automatic paid runner minutes on pushes.
 on:
@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   esp32p4-smoke:
-    name: LINA P4 V01 compilation and configuration checks
+    name: LINA P4 frame diagnostics compilation and configuration checks
     runs-on: windows-latest
     timeout-minutes: 50
     steps:
@@ -26,7 +26,7 @@ jobs:
 
       # Avoid the broken EIM PowerShell activation helper. ESP-IDF's own
       # export.bat prepares tool paths in this cmd process instead.
-      - name: Verify installation and build LINA P4 V01
+      - name: Verify installation and build LINA P4 frame diagnostics
         shell: cmd
         run: |
           @echo off
@@ -63,7 +63,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: lina-p4-v01-build-report
+          name: lina-p4-frame-diagnostics-build-report
           path: |
             p4-test-output/build.log
             p4-test-output/build-report.json
@@ -76,7 +76,7 @@ jobs:
       - name: Preserve validated test binary
         uses: actions/upload-artifact@v4
         with:
-          name: lina-p4-v01-test-only-do-not-flash
+          name: lina-p4-frame-diagnostics-test-only-do-not-flash
           path: p4-test-output/lina_p4_basis.bin
           if-no-files-found: error
           retention-days: 3

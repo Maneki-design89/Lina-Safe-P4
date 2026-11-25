@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -503,6 +504,43 @@ static esp_err_t lina_system_handler(httpd_req_t *req)
     return httpd_resp_send(req, response, length);
 }
 
+static esp_err_t frame_status_handler(httpd_req_t *req)
+{
+    static const char *const status_names[] = {
+        [LINA_FRAME_WAITING] = "waiting",
+        [LINA_FRAME_JPEG_ENVELOPE_OK] = "jpeg_envelope_ok",
+        [LINA_FRAME_INVALID_JPEG] = "invalid_jpeg",
+        [LINA_FRAME_QUEUE_FULL] = "queue_full",
+        [LINA_FRAME_BUFFER_LOSS] = "buffer_loss",
+        [LINA_FRAME_TRANSFER_ERROR] = "transfer_error",
+        [LINA_FRAME_STALE] = "stale",
+    };
+    lina_frame_diagnostic_t snapshots[LINA_FRAME_DIAGNOSTIC_STREAMS];
+    size_t count = app_uvc_get_frame_diagnostics(snapshots);
+    char response[512] = "{\"streams\":[";
+    size_t used = strlen(response);
+
+    for (size_t i = 0; i < count; ++i) {
+        const lina_frame_diagnostic_t *frame = &snapshots[i];
+        int written = snprintf(response + used, sizeof(response) - used,
+                               "%s{\"session\":%" PRIu64 ",\"sequence\":%" PRIu64
+                               ",\"usb_address\":%u,\"uvc_stream_index\":%u"
+                               ",\"received_us\":%" PRId64 ",\"age_us\":%" PRId64
+                               ",\"status\":\"%s\"}",
+                               i == 0 ? "" : ",", frame->session_id, frame->sequence,
+                               (unsigned)frame->usb_address, (unsigned)frame->uvc_stream_index,
+                               frame->received_us, frame->age_us, status_names[frame->status]);
+        if (written < 0 || (size_t)written >= sizeof(response) - used - 2) {
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Frame status format error");
+        }
+        used += (size_t)written;
+    }
+    memcpy(response + used, "]}", sizeof("]}"));
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, response, used + 2);
+}
+
 static esp_err_t start_webserver(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
@@ -520,6 +558,11 @@ static esp_err_t start_webserver(void)
         .method = HTTP_GET,
         .handler = lina_system_handler,
         .user_ctx = NULL
+    };
+    const httpd_uri_t frame_status_get = {
+        .uri = "/api/frame-status",
+        .method = HTTP_GET,
+        .handler = frame_status_handler,
     };
     httpd_uri_t cameras_get = {
         .uri = "/api/cameras",
@@ -571,6 +614,9 @@ static esp_err_t start_webserver(void)
         httpd_register_uri_handler(s_server, &api_404_get);
         httpd_register_uri_handler(s_server, &stream_get);
         httpd_register_uri_handler(s_server, &system_get);
+        if (httpd_register_uri_handler(s_server, &frame_status_get) != ESP_OK) {
+            ESP_LOGE(TAG, "Frame status endpoint registration failed");
+        }
         httpd_register_uri_handler(s_server, &static_handler);
     } else {
         goto exit;

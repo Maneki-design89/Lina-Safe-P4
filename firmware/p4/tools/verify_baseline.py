@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
 """Read-only structural verification of the Codex working copy (no hardware claims)."""
-import hashlib, json, pathlib, sys
+import argparse, hashlib, json, pathlib, sys
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--phase2-frame-diagnostics", action="store_true",
+                    help="allow only the four V01 files touched by frame diagnostics")
+args = parser.parse_args()
+overlay = set()
+if args.phase2_frame_diagnostics:
+    overlay = {"main/app_uvc.c", "main/app_uvc.h", "main/app_https.c", "main/CMakeLists.txt"}
 root=pathlib.Path(__file__).resolve().parents[1]
 hashes=json.loads((root/'docs/INCLUDED_SHA256.json').read_text(encoding='utf-8'))
 failed=[]
 for rel,digest in hashes.items():
     p=root/rel
-    if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest()!=digest:
+    if not p.is_file() or (rel not in overlay and hashlib.sha256(p.read_bytes()).hexdigest()!=digest):
         failed.append(rel)
 config=(root/'sdkconfig.cloud-example').read_text(encoding='utf-8')
 requirements={
@@ -26,5 +34,5 @@ for item in ('CONFIG_ESP_WIFI_PASSWORD=','CONFIG_ESP_WIFI_SOFTAP_PASSWORD='):
 if (root/'sdkconfig').exists():failed.append('WARNING: sdkconfig exists; verify it contains no live credentials before commit')
 if failed:
     print('FAIL: source integrity/config gate',*failed,sep='\n  - ');sys.exit(1)
-print(f'PASS: {len(hashes)} original source files preserved; key P4/C6 configuration and credential redaction verified.')
+print(f'PASS: {len(hashes) - len(overlay)} V01 manifest entries unchanged; key P4/C6 configuration and credential redaction verified.')
 print('This is not a compiler build, image equivalence test, or hardware validation.')
