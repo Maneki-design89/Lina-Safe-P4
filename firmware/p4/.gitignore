@@ -1,6 +1,7 @@
 # Never commit runtime credentials or generated files
 sdkconfig
 sdkconfig.old
+/main/secrets.h
 build/
 *.log
 .env

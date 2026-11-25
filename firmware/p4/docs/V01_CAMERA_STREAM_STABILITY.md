@@ -20,3 +20,17 @@ Am Gerät sind C6-Verbindung, tatsächliche UVC-Bildrate, Hotplug bei aktiven un
 Der lokale Linux-Cross-Build von `71ed59c4f5d6e6493018888f527b0a8e22bfd0bc` bestand mit ESP-IDF v6.1 (`fff9895c82d744c7237be8847347bdd1b07c6643`) und RISC-V GCC 15.2.0. Der Build lief ohne Compilerwarnungen. Der erzeugte `sdkconfig` ist bytegleich mit dem Cloud-Beispiel. Komponenten-Lockdatei, Partitionen und Flash-Offsets entsprechen dem V01-Testbuild.
 
 Die Test-App umfasst 901.808 Byte. In der Factory-Partition bleiben 634.192 Byte frei. SHA-256 der überprüften Test-App ist `3ba2d210d20e396355a5702bb1921838024a7531b6b06e1a3adab6eca06503fb`. Das erzeugte SPIFFS-Abbild umfasst 512.000 Byte. Die Testkonfiguration enthält Platzhalter. Es wurde nichts geflasht.
+
+## Lokaler WLAN-Build mit `secrets.h`
+
+Die vorhandene `secrets.h` nach `firmware/p4/main/secrets.h` kopieren. Anschließend in der ESP-IDF-6.1-Umgebung aus `firmware/p4` wie gewohnt `idf.py build` ausführen. Fehlt die lokale `sdkconfig` bei einem frischen Checkout mit Secret-Datei, legt CMake sie aus der V01-Vorlage an. Eine vorhandene oder ausdrücklich gewählte `sdkconfig` bleibt die Hardwarekonfiguration.
+
+`LINA_WIFI_SSID` und `LINA_WIFI_PASSWORD` konfigurieren das Router-WLAN. `LINA_WIFI_AP_SSID` und `LINA_WIFI_AP_PASSWORD` konfigurieren den V01-Fallback-AP. Eine ältere Secret-Datei mit nur den Routerwerten kann die AP-Werte aus einer vorhandenen Geräte-`sdkconfig` verwenden. Bei einem frischen Checkout beide AP-Werte in dieselbe Secret-Datei eintragen. Die Vorlage liegt in `main/secrets.example.h`. Leere Routerwerte erlauben den bisherigen AP-only-Modus.
+
+Git ignoriert `main/secrets.h`. Der Cloud-Testbuild verweigert eine vorhandene Secret-Datei. Eine lokal mit echten WLAN-Werten gebaute BIN enthält diese Werte.
+
+Prüfung für Commit `0cba885` mit ESP-IDF 6.1 auf ESP32-P4:
+
+- Ein frischer Checkout mit lokaler Testdatei und ohne `sdkconfig` baute mit der bytegleichen V01-Standardkonfiguration. Die Test-BIN enthielt die vier eigens erzeugten Testwerte.
+- Nach Entfernen der Secret-Datei baute der Cloud-Testpfad ohne Compilerwarnungen und ohne diese Testwerte. Bei vorhandener Secret-Datei hatte derselbe Einstieg den Build abgelehnt.
+- Erneutes Einsetzen der Datei wurde im bestehenden Build erkannt. Die lokale `sdkconfig` blieb bytegleich. Der Hosttest bestätigte zusätzlich die ältere Router-Datei mit AP-Werten aus der Geräte-`sdkconfig` und die Ablehnung unvollständiger Makropaare.

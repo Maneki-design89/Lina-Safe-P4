@@ -122,7 +122,10 @@ def main():
         "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
     }
     try:
-        if log_command([sys.executable, "tools/verify_baseline.py", "--camera-stream-stability"]):
+        if (PROJECT / "main" / "secrets.h").exists():
+            raise RuntimeError("Cloud test build requires a checkout without main/secrets.h")
+        if log_command([sys.executable, "tools/verify_baseline.py",
+                        "--camera-stream-stability", "--local-wifi-secrets"]):
             raise RuntimeError("Source integrity check failed")
         sdkconfig = PROJECT / "sdkconfig"
         example = PROJECT / "sdkconfig.cloud-example"

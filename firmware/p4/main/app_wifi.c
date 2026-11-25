@@ -10,16 +10,26 @@
 #include "nvs_flash.h"
 #include "lwip/ip_addr.h"
 
-/* The examples use WiFi configuration that you can set via 'make menuconfig'.
+#ifdef LINA_LOCAL_WIFI_SECRETS
+#include "secrets.h"
 
-   If you'd rather not, just change the below entries to strings with
-   the config you want - ie #define EXAMPLE_WIFI_SSID "mywifissid"
-*/
-#define EXAMPLE_ESP_WIFI_SSID      CONFIG_ESP_WIFI_SSID
-#define EXAMPLE_ESP_WIFI_PASS      CONFIG_ESP_WIFI_PASSWORD
-#define EXAMPLE_ESP_MAXIMUM_RETRY  CONFIG_ESP_MAXIMUM_RETRY
-#define EXAMPLE_ESP_WIFI_AP_SSID   CONFIG_ESP_WIFI_SOFTAP_SSID
-#define EXAMPLE_ESP_WIFI_AP_PASS   CONFIG_ESP_WIFI_SOFTAP_PASSWORD
+#if defined(LINA_WIFI_SSID) != defined(LINA_WIFI_PASSWORD)
+#error "Define LINA_WIFI_SSID and LINA_WIFI_PASSWORD together in main/secrets.h"
+#endif
+#if defined(LINA_WIFI_AP_SSID) != defined(LINA_WIFI_AP_PASSWORD)
+#error "Define LINA_WIFI_AP_SSID and LINA_WIFI_AP_PASSWORD together in main/secrets.h"
+#endif
+#endif
+
+#ifndef LINA_WIFI_SSID
+#define LINA_WIFI_SSID CONFIG_ESP_WIFI_SSID
+#define LINA_WIFI_PASSWORD CONFIG_ESP_WIFI_PASSWORD
+#endif
+#ifndef LINA_WIFI_AP_SSID
+#define LINA_WIFI_AP_SSID CONFIG_ESP_WIFI_SOFTAP_SSID
+#define LINA_WIFI_AP_PASSWORD CONFIG_ESP_WIFI_SOFTAP_PASSWORD
+#endif
+
 #define EXAMPLE_MAX_STA_CONN       CONFIG_ESP_WIFI_SOFTAP_MAX_STA
 #define EXAMPLE_IP_ADDR            CONFIG_SERVER_IP
 #define EXAMPLE_ESP_WIFI_AP_CHANNEL CONFIG_ESP_WIFI_AP_CHANNEL
@@ -157,12 +167,12 @@ void wifi_init_softap(esp_netif_t *wifi_netif)
     }
     wifi_config_t wifi_config;
     memset(&wifi_config, 0, sizeof(wifi_config_t));
-    snprintf((char *)wifi_config.ap.ssid, 32, "%s", EXAMPLE_ESP_WIFI_AP_SSID);
+    snprintf((char *)wifi_config.ap.ssid, 32, "%s", LINA_WIFI_AP_SSID);
     wifi_config.ap.ssid_len = strlen((char *)wifi_config.ap.ssid);
-    snprintf((char *)wifi_config.ap.password, 64, "%s", EXAMPLE_ESP_WIFI_AP_PASS);
+    snprintf((char *)wifi_config.ap.password, 64, "%s", LINA_WIFI_AP_PASSWORD);
     wifi_config.ap.max_connection = EXAMPLE_MAX_STA_CONN;
     wifi_config.ap.authmode = WIFI_AUTH_WPA_WPA2_PSK;
-    if (strlen(EXAMPLE_ESP_WIFI_AP_PASS) == 0) {
+    if (strlen(LINA_WIFI_AP_PASSWORD) == 0) {
         wifi_config.ap.authmode = WIFI_AUTH_OPEN;
     }
     if (EXAMPLE_ESP_WIFI_AP_CHANNEL > 0) {
@@ -179,8 +189,8 @@ void wifi_init_sta(esp_netif_t *wifi_netif)
 {
     wifi_config_t wifi_config;
     memset(&wifi_config, 0, sizeof(wifi_config_t));
-    snprintf((char *)wifi_config.sta.ssid, 32, "%s", EXAMPLE_ESP_WIFI_SSID);
-    snprintf((char *)wifi_config.sta.password, 64, "%s", EXAMPLE_ESP_WIFI_PASS);
+    snprintf((char *)wifi_config.sta.ssid, 32, "%s", LINA_WIFI_SSID);
+    snprintf((char *)wifi_config.sta.password, 64, "%s", LINA_WIFI_PASSWORD);
 
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
 
@@ -202,8 +212,18 @@ void app_wifi_init(void)
     wifi_mode_t mode = WIFI_MODE_NULL;
     esp_netif_t *wifi_ap_netif = NULL;
     esp_netif_t *wifi_sta_netif = NULL;
-    lina_sta_configured = (strlen(EXAMPLE_ESP_WIFI_SSID) > 0);
-    bool ap_ready = (strlen(EXAMPLE_ESP_WIFI_AP_SSID) > 0);
+    lina_sta_configured = (strlen(LINA_WIFI_SSID) > 0);
+    bool ap_ready = (strlen(LINA_WIFI_AP_SSID) > 0);
+#ifdef LINA_LOCAL_WIFI_SECRETS
+    const char *placeholder = "REDACTED_NOT_FOR_DEVICE";
+    if ((lina_sta_configured &&
+         (strcmp(LINA_WIFI_SSID, placeholder) == 0 || strcmp(LINA_WIFI_PASSWORD, placeholder) == 0)) ||
+        (ap_ready &&
+         (strcmp(LINA_WIFI_AP_SSID, placeholder) == 0 || strcmp(LINA_WIFI_AP_PASSWORD, placeholder) == 0))) {
+        ESP_LOGE(TAG, "LINA: WLAN placeholders must be replaced in main/secrets.h or the local sdkconfig");
+        return;
+    }
+#endif
     if (lina_sta_configured && !ap_ready) {
         ESP_LOGE(TAG, "LINA: fallback AP missing; WiFi init refused");
         return;
