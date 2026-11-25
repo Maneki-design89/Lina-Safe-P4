@@ -58,3 +58,9 @@ node tools/replay_observer.cjs /tmp/lina-frames.rgba 42 58 72 58 > /tmp/lina-obs
 | 15:03:42 | 60 / 70 | 103 / 93 |
 | 15:31:31 | 59 / 74 | 108 / 95 |
 | 15:49:43 | 42 / 58 | 72 / 58 |
+
+## Windows-Cross-Build
+
+Windows-Run [45517067437](https://github.com/Maneki-design89/Lina-Safe-P4/actions/runs/45517067437) hat Commit `12024189005b1799faafb3be8b319c1cb797177b` mit ESP-IDF 6.1 und RISC-V GCC 15.2.0 gebaut. Das Compilerprotokoll meldete keine Warnungen. Der erzeugte `sdkconfig` hat keine inhaltlichen Abweichungen vom Cloud-Beispiel. Die Komponenten-Lockdatei, Partitionen und Flash-Offsets entsprechen dem V01-Testbuild. Die App umfasst 902.800 Byte. In der Factory-Partition sind 633.200 Byte frei.
+
+Die heruntergeladene Test-BIN hatte die protokollierte SHA-256 `1a63811fbd327ae6364b320709eac38cbc4e2cc3d25005abe816dd82a2f91056`. Sie enthält Platzhalter und darf nicht geflasht werden. Der Lauf belegt die Kompilierung. Der Geräteablauf mit C170, WLAN und parallelen Webstream-Clients bleibt zu prüfen.
