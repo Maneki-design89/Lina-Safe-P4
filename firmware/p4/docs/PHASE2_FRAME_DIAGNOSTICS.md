@@ -26,3 +26,35 @@ Im Fall von Stop oder Abziehen wird die Sitzung aus der Diagnose entfernt. Eine 
 - Die Integritätsprüfung für dieses Modul läuft mit `python tools/verify_baseline.py --phase2-frame-diagnostics`. Das V01-Manifest bleibt erhalten. Vier Dateien für UVC-Anbindung, HTTP und Buildregistrierung sind von der Bytegleichheit ausgenommen.
 - Am C170 sind tatsächliche JPEG-Profile, Diagnosealter, Frame-Rate, Wiederanlauf nach Abziehen und Verhalten bei zwei Webstream-Clients zu prüfen. Die bestehende gemeinsame Stream-Queue und das Beenden eines Streams durch einen Client sind Teil dieser Regression.
 - Die Ballonpräsenz wird mit separaten Aufnahmen für leeren Hintergrund, Ballon, Teilkontur, Fremdobjekte und Kameraverlust geprüft. Größen- und Abschaltwerte brauchen eigene Messreihen.
+
+## Wiedergabe der drei Aufnahmen vom 3. November
+
+Die Originaldateien wurden lokal als WebM mit VP8, 640 × 480, geprüft. Für die Wiedergabe wurde auf 5 Bilder pro Sekunde und 160 × 120 RGBA abgetastet. `tools/replay_observer.cjs` führt den bestehenden JavaScript-Observer aus `spiffs/record.html` mit simuliertem Canvas und Videotakt aus. Pro Aufnahme wurden Anschluss und Bettkante manuell aus der Ansicht abgelesen. Die Achse zeigte waagerecht nach rechts. Referenz ist das dritte Abtastbild bei 0,4 s vor dem Füllen. Die Intervalle sind anhand der Sichtung gesetzt. Ausgewertet wurde die bestätigte Präsenz eines aufgeblasenen Ballons **am Anschluss**.
+
+| Clip | Zeitfenster | Bestätigte Präsenz / Auswertungen |
+|---|---|---|
+| 15:03:42 | 0–23 s vor dem Auftauchen des losen Ballons | 0 / 116 |
+| 15:03:42 | 25–42 s mit losem Ballon im Bild | 2 / 86 Fehlmeldungen am Anschluss |
+| 15:31:31 | 0–9 s vor dem Füllen | 0 / 46 |
+| 15:31:31 | 10–27,6 s mit gefülltem oder wachsendem Ballon am Anschluss | 2 / 89 |
+| 15:49:43 | 0–6 s vor dem Füllen | 0 / 31 |
+| 15:49:43 | 7,5–28,6 s mit gefülltem oder wachsendem Ballon am Anschluss | 106 / 106 |
+
+Der Observer meldete in diesen Zeitfenstern keine gültige Geometrie. Bei allen drei Videos konnte eine erneute Abtastung desselben unveränderten Eingabebilds allein den Präsenzzähler von Kandidat auf Bestätigung bringen. Das neue `/api/frame-status` liefert eine Sitzungs- und Sequenzkennung für die Bildzufuhr. Der alte Browser-Observer verwendet sie noch nicht. Der Status-Schnappschuss identifiziert auch nicht das gerade von einem HTTP-Client angezeigte Bild. Für eine Korrektur braucht der Observer eine Kennung zusammen mit genau dem ausgewerteten Frame.
+
+Die Werte sind ein explorativer Replay-Befund für diese drei Aufnahmen und die unten genannten Markierungen. WebM-Zeitstempel beschreiben das aufgezeichnete Video. Sie messen weder den UVC-Empfang noch Belichtung, Ventilreaktion oder Abschaltlatenz.
+
+### Reproduzieren
+
+Befehle aus `firmware/p4` ausführen. Für die anderen Clips Dateinamen und Markierungen entsprechend der Tabelle einsetzen.
+
+```sh
+ffmpeg -i LINA_P4_2026-11-03_15-49-43_640x480.webm -vf 'fps=5,scale=160:120:flags=bilinear' -pix_fmt rgba -f rawvideo /tmp/lina-frames.rgba
+node tools/replay_observer.cjs /tmp/lina-frames.rgba 42 58 72 58 > /tmp/lina-observer.json
+```
+
+| Clip | Anschluss x/y | Bettkante y links/rechts |
+|---|---:|---:|
+| 15:03:42 | 60 / 70 | 103 / 93 |
+| 15:31:31 | 59 / 74 | 108 / 95 |
+| 15:49:43 | 42 / 58 | 72 / 58 |
