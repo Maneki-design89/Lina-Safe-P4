@@ -64,3 +64,19 @@ node tools/replay_observer.cjs /tmp/lina-frames.rgba 42 58 72 58 > /tmp/lina-obs
 Windows-Run [45517067437](https://github.com/Maneki-design89/Lina-Safe-P4/actions/runs/45517067437) hat Commit `12024189005b1799faafb3be8b319c1cb797177b` mit ESP-IDF 6.1 und RISC-V GCC 15.2.0 gebaut. Das Compilerprotokoll meldete keine Warnungen. Der erzeugte `sdkconfig` hat keine inhaltlichen Abweichungen vom Cloud-Beispiel. Die Komponenten-Lockdatei, Partitionen und Flash-Offsets entsprechen dem V01-Testbuild. Die App umfasst 902.800 Byte. In der Factory-Partition sind 633.200 Byte frei.
 
 Die heruntergeladene Test-BIN hatte die protokollierte SHA-256 `1a63811fbd327ae6364b320709eac38cbc4e2cc3d25005abe816dd82a2f91056`. Sie enthält Platzhalter und darf nicht geflasht werden. Der Lauf belegt die Kompilierung. Der Geräteablauf mit C170, WLAN und parallelen Webstream-Clients bleibt zu prüfen.
+
+## Zuordnung im MJPEG-Stream
+
+Der Folge-Branch `phase2/mjpeg-frame-identity` überträgt die Metadaten zusammen mit dem JPEG im selben Multipart-Teil. Die bestehende UVC-Queue hält dazu beim Framezeiger eine Kopie der Metadaten. Der HTTP-Worker kann so auch ein älteres Frame mit seiner eigenen Kennung verschicken. Die Kennung in `/api/frame-status` bezeichnet weiterhin den jüngsten Diagnosezustand.
+
+| Multipart-Header | Bedeutung |
+|---|---|
+| `X-Lina-Frame-Session` | Sitzung des UVC-Streams seit dessen Start |
+| `X-Lina-Frame-Sequence` | Nummer des Empfangs-Callbacks in der Sitzung. Verworfene Frames können Lücken hinterlassen. |
+| `X-Lina-Frame-Received-Us` | Lokaler monotonic timer am Eintritt in den UVC-Frame-Callback |
+| `X-Lina-Frame-Age-Us` | Alter beim Vorbereiten des Multipart-Headers. Netzwerk- und Dekodierzeit kommen hinzu. |
+| `X-Lina-Jpeg-Envelope` | `ok`, `invalid` oder `unavailable` für die Strukturprüfung des jeweiligen Frames |
+
+Kennungen mit `0` und Zeitwerte mit `-1` stehen für fehlende Metadaten. Die Kennung unterscheidet Frame-Lieferungen der laufenden Firmware. Sie ist weder ein Hash über den Bildinhalt noch eine Messung der Kamerabelichtungszeit. Darstellung und Auswertung im bisherigen Browser-Observer verwenden weiterhin das Vorschau-Element.
+
+Ein simulierter Hosttest mit den C-Funktionen für Queue und Ausgabe hat die Zuordnung zwischen Header und JPEG-Bytes, Sequenzlücken bei voller Queue, regenerierte Kennungen nach Neustart, Alter und fehlende Metadaten geprüft. ESP32-P4-Cross-Build und Geräteprüfung stehen für diesen Folge-Branch aus. Run 45517067437 gilt für den vorherigen Diagnose-Build.

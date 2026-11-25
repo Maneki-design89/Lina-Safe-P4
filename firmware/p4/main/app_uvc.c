@@ -70,6 +70,7 @@ typedef struct uvc_dev_s {
     int64_t last_frame_time_us;
     int64_t lina_last_diag_us;
     uint64_t lina_frame_session;
+    uint64_t lina_frame_sequence;
     size_t frame_info_num;
     SLIST_ENTRY(uvc_dev_s) list_entry;
     uvc_host_frame_info_t frame_info[];
@@ -79,6 +80,11 @@ typedef struct {
     int uvc_dev_num;
     SLIST_HEAD(list_dev, uvc_dev_s) uvc_devices_list;
 } uvc_dev_obj_t;
+
+typedef struct {
+    const uvc_host_frame_t *frame;
+    lina_uvc_frame_metadata_t metadata;
+} uvc_queued_frame_t;
 
 static uvc_dev_obj_t p_uvc_dev_obj = {0};
 
@@ -103,6 +109,7 @@ static void start_frame_diagnostics(uvc_dev_t *dev)
     for (size_t i = 0; i < LINA_FRAME_DIAGNOSTIC_STREAMS; ++i) {
         if (frame_diagnostics[i].session_id == 0) {
             dev->lina_frame_session = ++last_frame_session;
+            dev->lina_frame_sequence = 0;
             frame_diagnostics[i] = (lina_frame_diagnostic_t){
                 .session_id = dev->lina_frame_session,
                 .received_us = -1,
@@ -135,14 +142,26 @@ static uint64_t get_frame_session(const uvc_dev_t *dev)
     return session_id;
 }
 
-static void record_frame_diagnostic(uint64_t session_id, lina_frame_diagnostic_status_t status,
-                                    int64_t received_us)
+static lina_uvc_frame_metadata_t identify_frame(uvc_dev_t *dev, int64_t received_us)
+{
+    portENTER_CRITICAL(&frame_diagnostics_lock);
+    lina_uvc_frame_metadata_t metadata = {
+        .session_id = dev->lina_frame_session,
+        .sequence = dev->lina_frame_session != 0 ? ++dev->lina_frame_sequence : 0,
+        .received_us = received_us,
+    };
+    portEXIT_CRITICAL(&frame_diagnostics_lock);
+    return metadata;
+}
+
+static void record_frame_diagnostic(uint64_t session_id, uint64_t sequence,
+                                    lina_frame_diagnostic_status_t status, int64_t received_us)
 {
     portENTER_CRITICAL(&frame_diagnostics_lock);
     lina_frame_diagnostic_t *diagnostic = find_frame_session(session_id);
     if (diagnostic != NULL) {
         if (received_us >= 0) {
-            ++diagnostic->sequence;
+            diagnostic->sequence = sequence;
         }
         diagnostic->status = status;
         diagnostic->received_us = received_us;
@@ -245,9 +264,9 @@ static esp_err_t uvc_cleanup_stream(uvc_dev_t *dev)
         }
     }
 
-    uvc_host_frame_t *frame = NULL;
-    while (xQueueReceive(dev->frame_queue, &frame, 0) == pdTRUE) {
-        esp_err_t err = uvc_host_frame_return(dev->stream, frame);
+    uvc_queued_frame_t queued;
+    while (xQueueReceive(dev->frame_queue, &queued, 0) == pdTRUE) {
+        esp_err_t err = uvc_host_frame_return(dev->stream, (uvc_host_frame_t *)queued.frame);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "Cam[%d] frame_return failed: %s", dev->index, esp_err_to_name(err));
         }
@@ -316,7 +335,7 @@ static void uvc_task(void *arg)
 {
     uvc_dev_t *dev = (uvc_dev_t *)arg;
     dev->event_group = xEventGroupCreate();
-    dev->frame_queue = xQueueCreate(2, sizeof(uvc_host_frame_t *));
+    dev->frame_queue = xQueueCreate(2, sizeof(uvc_queued_frame_t));
     SLIST_INSERT_HEAD(&p_uvc_dev_obj.uvc_devices_list, dev, list_entry);
     p_uvc_dev_obj.uvc_dev_num++;
 
@@ -477,7 +496,7 @@ void stream_callback(const uvc_host_stream_event_data_t *event, void *user_ctx)
     uvc_dev_t *dev = (uvc_dev_t *)user_ctx;
     switch (event->type) {
     case UVC_HOST_TRANSFER_ERROR:
-        record_frame_diagnostic(get_frame_session(dev), LINA_FRAME_TRANSFER_ERROR, -1);
+        record_frame_diagnostic(get_frame_session(dev), 0, LINA_FRAME_TRANSFER_ERROR, -1);
         ESP_LOGE(TAG, "Cam[%d] USB error", dev->index);
         break;
     case UVC_HOST_DEVICE_DISCONNECTED:
@@ -486,11 +505,11 @@ void stream_callback(const uvc_host_stream_event_data_t *event, void *user_ctx)
         xEventGroupSetBits(dev->event_group, EVENT_DISCONNECT);
         break;
     case UVC_HOST_FRAME_BUFFER_OVERFLOW:
-        record_frame_diagnostic(get_frame_session(dev), LINA_FRAME_BUFFER_LOSS, -1);
+        record_frame_diagnostic(get_frame_session(dev), 0, LINA_FRAME_BUFFER_LOSS, -1);
         ESP_LOGW(TAG, "Cam[%d] Frame buffer overflow", dev->index);
         break;
     case UVC_HOST_FRAME_BUFFER_UNDERFLOW:
-        record_frame_diagnostic(get_frame_session(dev), LINA_FRAME_BUFFER_LOSS, -1);
+        record_frame_diagnostic(get_frame_session(dev), 0, LINA_FRAME_BUFFER_LOSS, -1);
         ESP_LOGD(TAG, "Cam[%d] Frame buffer underflow", dev->index);
         break;
     default:
@@ -503,7 +522,7 @@ bool frame_callback(const uvc_host_frame_t *frame, void *user_ctx)
 {
     uvc_dev_t *dev = (uvc_dev_t *)user_ctx;
     int64_t now_us = esp_timer_get_time();
-    uint64_t session_id = get_frame_session(dev);
+    lina_uvc_frame_metadata_t metadata = identify_frame(dev, now_us);
     float fps = 0.0f;
     float interval_ms = 0.0f;
 
@@ -534,16 +553,20 @@ bool frame_callback(const uvc_host_frame_t *frame, void *user_ctx)
         break;
     }
     // Inspect the buffer only while it is still owned by the driver callback.
-    bool jpeg_ok = session_id != 0 && frame->vs_format.format == UVC_VS_FORMAT_MJPEG &&
-                   lina_mjpeg_envelope_ok(frame->data, frame->data_len, frame->data_buffer_len,
-                                          frame->vs_format.h_res, frame->vs_format.v_res);
-    if (xQueueSend(dev->frame_queue, &frame, 0) != pdPASS) {
-        record_frame_diagnostic(session_id, LINA_FRAME_QUEUE_FULL, now_us);
+    metadata.jpeg_envelope_ok =
+        metadata.session_id != 0 && frame->vs_format.format == UVC_VS_FORMAT_MJPEG &&
+        lina_mjpeg_envelope_ok(frame->data, frame->data_len, frame->data_buffer_len,
+                              frame->vs_format.h_res, frame->vs_format.v_res);
+
+    const uvc_queued_frame_t queued = {.frame = frame, .metadata = metadata};
+    if (xQueueSend(dev->frame_queue, &queued, 0) != pdPASS) {
+        record_frame_diagnostic(metadata.session_id, metadata.sequence, LINA_FRAME_QUEUE_FULL, now_us);
         // drop frame
         return true;
     }
 
-    record_frame_diagnostic(session_id, jpeg_ok ? LINA_FRAME_JPEG_ENVELOPE_OK : LINA_FRAME_INVALID_JPEG,
+    record_frame_diagnostic(metadata.session_id, metadata.sequence,
+                            metadata.jpeg_envelope_ok ? LINA_FRAME_JPEG_ENVELOPE_OK : LINA_FRAME_INVALID_JPEG,
                             now_us);
 
     // If we return false from this callback, we must return the frame with uvc_host_frame_return(stream, frame);
@@ -693,17 +716,17 @@ esp_err_t app_uvc_get_connect_dev_num(int *num)
     return ESP_OK;
 }
 
-uvc_host_frame_t *app_uvc_get_frame_by_index(int index)
+uvc_host_frame_t *app_uvc_get_frame_by_index(int index, lina_uvc_frame_metadata_t *metadata)
 {
-    uvc_host_frame_t *frame = NULL;
     uvc_dev_t *dev;
     SLIST_FOREACH(dev, &p_uvc_dev_obj.uvc_devices_list, list_entry) {
         if (dev->index == index) {
-            if (xQueueReceive(dev->frame_queue, &frame, pdMS_TO_TICKS(1000)) == pdTRUE) {
-                return frame;
-            } else {
-                return NULL;
+            uvc_queued_frame_t queued;
+            if (xQueueReceive(dev->frame_queue, &queued, pdMS_TO_TICKS(1000)) == pdTRUE) {
+                *metadata = queued.metadata;
+                return (uvc_host_frame_t *)queued.frame;
             }
+            return NULL;
         }
     }
     return NULL;

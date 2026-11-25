@@ -33,7 +33,14 @@ void app_uvc_free_dev_frame_info(uvc_dev_info_t *dev_info);
 
 esp_err_t app_uvc_get_connect_dev_num(int *num);
 
-uvc_host_frame_t *app_uvc_get_frame_by_index(int index);
+typedef struct {
+    uint64_t session_id;
+    uint64_t sequence;
+    int64_t received_us;
+    bool jpeg_envelope_ok;
+} lina_uvc_frame_metadata_t;
+
+uvc_host_frame_t *app_uvc_get_frame_by_index(int index, lina_uvc_frame_metadata_t *metadata);
 
 esp_err_t app_uvc_return_frame_by_index(int index, uvc_host_frame_t *frame);
 
