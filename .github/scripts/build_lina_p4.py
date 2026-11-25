@@ -122,7 +122,7 @@ def main():
         "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
     }
     try:
-        if log_command([sys.executable, "tools/verify_baseline.py", "--phase2-frame-diagnostics"]):
+        if log_command([sys.executable, "tools/verify_baseline.py", "--phase2-observer-frame-identity"]):
             raise RuntimeError("Source integrity check failed")
         sdkconfig = PROJECT / "sdkconfig"
         example = PROJECT / "sdkconfig.cloud-example"

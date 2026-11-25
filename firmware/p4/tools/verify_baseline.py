@@ -5,10 +5,14 @@ import argparse, hashlib, json, pathlib, sys
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--phase2-frame-diagnostics", action="store_true",
                     help="allow only the four V01 files touched by frame diagnostics")
+parser.add_argument("--phase2-observer-frame-identity", action="store_true",
+                    help="also allow the recording page to consume MJPEG frame identities")
 args = parser.parse_args()
 overlay = set()
-if args.phase2_frame_diagnostics:
+if args.phase2_frame_diagnostics or args.phase2_observer_frame_identity:
     overlay = {"main/app_uvc.c", "main/app_uvc.h", "main/app_https.c", "main/CMakeLists.txt"}
+if args.phase2_observer_frame_identity:
+    overlay.add("spiffs/record.html")
 root=pathlib.Path(__file__).resolve().parents[1]
 hashes=json.loads((root/'docs/INCLUDED_SHA256.json').read_text(encoding='utf-8'))
 failed=[]

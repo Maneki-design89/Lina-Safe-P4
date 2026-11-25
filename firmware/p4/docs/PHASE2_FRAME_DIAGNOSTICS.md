@@ -80,3 +80,19 @@ Der Folge-Branch `phase2/mjpeg-frame-identity` überträgt die Metadaten zusamme
 Kennungen mit `0` und Zeitwerte mit `-1` stehen für fehlende Metadaten. Die Kennung unterscheidet Frame-Lieferungen der laufenden Firmware. Sie ist weder ein Hash über den Bildinhalt noch eine Messung der Kamerabelichtungszeit. Darstellung und Auswertung im bisherigen Browser-Observer verwenden weiterhin das Vorschau-Element.
 
 Ein simulierter Hosttest mit den C-Funktionen für Queue und Ausgabe hat die Zuordnung zwischen Header und JPEG-Bytes, Sequenzlücken bei voller Queue, regenerierte Kennungen nach Neustart, Alter und fehlende Metadaten geprüft. ESP32-P4-Cross-Build und Geräteprüfung stehen für diesen Folge-Branch aus. Run 45517067437 gilt für den vorherigen Diagnose-Build.
+
+## Auswertung der Kennung im Browser
+
+Auf dem Branch `phase2/observer-frame-identity` liest `record.html` das JPEG und seine Metadaten aus derselben MJPEG-Verbindung. Die Browser-Aufzeichnung verwendet die daraus erzeugte Vorschau. Ein V01-Stream ohne Metadaten bleibt als Vorschau und Aufnahme verwendbar. Der Observer benötigt für die Auswertung eine gültige Kennung.
+
+Der Observer wertet eine Kombination aus Sitzung und Sequenz höchstens einmal aus. Ältere, ungültige und überalterte Frames setzen das laufende Ergebnis auf ungültig. Wiederholte Teile mit derselben Kennung verlängern die Gültigkeit des zuerst ausgewerteten Bilds nicht. Beim Ende der Verbindung wird der alte Befund verworfen. Nach einem Sitzungswechsel ist eine neue Kalibrierung erforderlich. Das Diagnosealter verwendet den im Multipart-Header gemeldeten Wert plus die ab der Header-Verarbeitung im Browser gemessene Zeit. Latenz vor dem Eintreffen des Headers wird davon nicht erfasst. Identische Bildinhalte mit verschiedenen Sequenzen bleiben möglich.
+
+Die Parser-Tests laufen in `firmware/p4` mit `node --test tests/test_frame_stream.cjs`. Ein Chromium-Test mit simuliertem MJPEG-Server deckt Kalibrierung, Bestätigung durch verschiedene Kennungen, Wiederholungen, Altersgrenze, ungültiges JPEG, getrennte Verbindung und WebM-Aufnahme ohne Metadaten ab. Für den Test wurden aus `15-49-43` zwei JPEGs bei 0,4 und 8,0 s erzeugt.
+
+```sh
+ffmpeg -ss 0.4 -i LINA_P4_2026-11-03_15-49-43_640x480.webm -frames:v 1 -q:v 2 /tmp/lina-baseline.jpg
+ffmpeg -ss 8.0 -i LINA_P4_2026-11-03_15-49-43_640x480.webm -frames:v 1 -q:v 2 /tmp/lina-balloon.jpg
+CHROMIUM_PATH=/usr/bin/chromium node tests/test_observer_browser.cjs /tmp/lina-baseline.jpg /tmp/lina-balloon.jpg
+```
+
+Der Chromium-Test benötigt Playwright. Die Firmware-Integritätsprüfung verwendet `--phase2-observer-frame-identity`, um auch die geänderte Aufnahmeseite zu erlauben. Der ältere Präsenzalgorithmus wurde für diese Änderung als Prüfgegenstand beibehalten. Die bekannten Fehlmeldungen aus dem Replay und die Prüfung mit angeschlossener C170 bleiben offen. Der Browserstand wurde lokal geprüft. Ein neuer Windows-Cross-Build einschließlich SPIFFS steht aus.
