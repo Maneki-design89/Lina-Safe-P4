@@ -66,6 +66,7 @@ typedef struct uvc_dev_s {
     QueueHandle_t frame_queue;
     bool if_streaming;
     bool disconnected;
+    bool idle_stopping;
     unsigned clients;
     unsigned frame_users;
     int active_frame_index;                        // Only used for if_streaming is true
@@ -107,7 +108,8 @@ static float camera_fps(const uvc_host_frame_info_t *mode)
             const uint32_t max = mode->interval_max;
             const uint32_t step = mode->interval_step;
             for (uint32_t interval = interval_15_fps; interval <= interval_15_fps + 1; ++interval) {
-                if (interval >= min && interval <= max && (step == 0 || (interval - min) % step == 0)) {
+                if (interval >= min && interval <= max &&
+                    (step == 0 ? interval == min : (interval - min) % step == 0)) {
                     return UVC_DESC_DWFRAMEINTERVAL_TO_FPS(interval);
                 }
             }
@@ -293,6 +295,9 @@ static void uvc_task(void *arg)
 
         xSemaphoreTake(devices_lock, portMAX_DELAY);
         const bool idle = (uxBits & EVENT_IDLE) && dev->clients == 0;
+        if (idle && !(uxBits & EVENT_STOP) && dev->stream != NULL) {
+            dev->idle_stopping = true;
+        }
         const int frame_index = dev->require_frame_index;
         xSemaphoreGive(devices_lock);
 
@@ -371,6 +376,7 @@ static void uvc_task(void *arg)
             xSemaphoreTake(devices_lock, portMAX_DELAY);
             dev->last_frame_time_us = 0;
             dev->active_frame_index = frame_index;
+            dev->idle_stopping = false;
             dev->if_streaming = !dev->disconnected;
             xSemaphoreGive(devices_lock);
         }
@@ -626,6 +632,7 @@ esp_err_t app_uvc_control_dev_by_index(int index, bool if_open, int resolution_i
         xEventGroupSetBits(dev->event_group, EVENT_START);
     } else if (dev->clients == 0) {
         // A viewer closes its HTTP stream separately. Deactivation must not stop other viewers.
+        dev->idle_stopping = false;
         xEventGroupSetBits(dev->event_group, EVENT_STOP);
     }
     xSemaphoreGive(devices_lock);
@@ -690,6 +697,9 @@ app_uvc_stream_client_t *app_uvc_stream_acquire(int index)
     uvc_dev_t *dev = find_device(index);
     if (dev != NULL && !dev->disconnected) {
         ++dev->clients;
+        if (dev->idle_stopping) {
+            xEventGroupSetBits(dev->event_group, EVENT_START);
+        }
     } else {
         dev = NULL;
     }
