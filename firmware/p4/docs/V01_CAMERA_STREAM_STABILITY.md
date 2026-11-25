@@ -14,3 +14,9 @@ Die Änderungen basieren auf V01-Cross-Build-Commit `6964ed8`. Der Startpfad ble
 Der Hosttest mit den unveränderten ESP-Aufrufstellen und simuliertem Treiber prüfte diskrete und kontinuierliche USB-Intervalle, den Rückfall auf die Standardbildrate, V01-Pufferparameter, zwei HTTP-Clients einschließlich Deaktivierungsaufruf und erneutem Beitritt beim Stopp, Sendefehler, Startfehler des HTTP-Workers, ausstehende Frames und das verzögerte Schließen nach Abziehen. Die C-Hostprüfung lief mit ASan und UBSan. Die Quellenprüfung `python tools/verify_baseline.py --camera-stream-stability` bestätigte 1.382 unveränderte V01-Manifest-Einträge.
 
 Am Gerät sind C6-Verbindung, tatsächliche UVC-Bildrate, Hotplug bei aktiven und inaktiven Streams sowie die Wirkung zweier gleichzeitiger Clients zu prüfen.
+
+## ESP32-P4-Cross-Build
+
+Der lokale Linux-Cross-Build von `71ed59c4f5d6e6493018888f527b0a8e22bfd0bc` bestand mit ESP-IDF v6.1 (`fff9895c82d744c7237be8847347bdd1b07c6643`) und RISC-V GCC 15.2.0. Der Build lief ohne Compilerwarnungen. Der erzeugte `sdkconfig` ist bytegleich mit dem Cloud-Beispiel. Komponenten-Lockdatei, Partitionen und Flash-Offsets entsprechen dem V01-Testbuild.
+
+Die Test-App umfasst 901.808 Byte. In der Factory-Partition bleiben 634.192 Byte frei. SHA-256 der überprüften Test-App ist `3ba2d210d20e396355a5702bb1921838024a7531b6b06e1a3adab6eca06503fb`. Das erzeugte SPIFFS-Abbild umfasst 512.000 Byte. Die Testkonfiguration enthält Platzhalter. Es wurde nichts geflasht.
