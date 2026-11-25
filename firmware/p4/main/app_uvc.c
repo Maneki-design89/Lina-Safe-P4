@@ -373,6 +373,12 @@ static void uvc_task(void *arg)
                 (void)uvc_cleanup_stream(dev);
                 continue;
             }
+            uvc_host_stream_format_t negotiated;
+            if (uvc_host_stream_format_get(dev->stream, &negotiated) == ESP_OK) {
+                ESP_LOGI(TAG, "Cam[%d] negotiated %u x %u at %.2f fps", dev->index,
+                         negotiated.h_res, negotiated.v_res, negotiated.fps);
+            }
+
             xSemaphoreTake(devices_lock, portMAX_DELAY);
             dev->last_frame_time_us = 0;
             dev->active_frame_index = frame_index;
@@ -584,7 +590,8 @@ static esp_err_t uvc_open(uvc_dev_t *dev, int frame_index)
         },
     };
 
-    ESP_LOGI(TAG, "Opening the UVC[%d]...", dev->index);
+    ESP_LOGI(TAG, "Open UVC[%d] with requested %u x %u at %.2f fps", dev->index,
+             stream_config.vs_format.h_res, stream_config.vs_format.v_res, stream_config.vs_format.fps);
     ESP_LOGI(TAG, "UVC[%d] buffers: frame_size=%zu, frame_buffers=%d, urb_size=%zu", dev->index, frame_size, number_of_frame_buffers, urb_size);
     esp_err_t err = uvc_host_stream_open(&stream_config, pdMS_TO_TICKS(5000), &dev->stream);
     if (ESP_OK != err) {

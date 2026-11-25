@@ -4,7 +4,7 @@ Die Änderungen basieren auf V01-Cross-Build-Commit `6964ed8`. Der Startpfad ble
 
 ## Änderungen
 
-- Bei MJPEG mit 640 × 480 wird der Kamera ein Intervall um 66,67 ms angefordert, sofern ihr USB-Deskriptor den entsprechenden diskreten Wert oder Bereich anbietet. Andere Modi verwenden das bisherige Standardintervall. Frame-Puffer, URBs, USB-Host- und PSRAM-Einstellungen entsprechen V01.
+- Bei MJPEG mit 640 × 480 wird der Kamera ein Intervall um 66,67 ms angefordert, sofern ihr USB-Deskriptor den entsprechenden diskreten Wert oder Bereich anbietet. Andere Modi verwenden das bisherige Standardintervall. Das UVC-Log nennt die angeforderte und die ausgehandelte Bildrate. Frame-Puffer, URBs, USB-Host- und PSRAM-Einstellungen entsprechen V01.
 - Jede HTTP-Stream-Anfrage hält eine Referenz auf ihr Kameragerät. Ein beendeter Client gibt sie frei. Die Kamera wird nach dem letzten Client gestoppt. Trifft ein neuer Client während dieses Stopps ein, wird die zuletzt angeforderte Auflösung anschließend erneut gestartet. Ein Deaktivierungsaufruf kann die Kamera stoppen, sobald keine Stream-Anfrage mehr offen ist. Die alte Frame-Queue wird weiterhin gemeinsam genutzt. Parallele Clients können sich die ankommenden Frames teilen.
 - Entliehene Frames werden zum ursprünglichen Stream zurückgegeben. Schlägt das Schließen des UVC-Streams fehl, bleiben Treiberkontext und Queue bis zum erfolgreichen Schließen erhalten. Eine getrennte Kamera wird bis zum Ende ihrer offenen Clients als nicht verfügbar geführt. Erst dann kann ihre ID erneut verwendet werden.
 - Der HTTP-Worker erhält den ursprünglichen Sende- oder Frame-Rückgabefehler. Eine Startanforderung für die bereits aktive Auflösung ist idempotent. Nicht angebotene Auflösungsindizes werden abgelehnt.
