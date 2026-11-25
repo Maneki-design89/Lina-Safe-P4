@@ -18,6 +18,7 @@
 #include "freertos/queue.h"
 #include "usb/uvc_host.h"
 #include "app_uvc.h"
+#include "balloon_observer.h"
 
 #define DEFAULT_FRAME_BUFFERS 2 // Number of frames from the camera when SPIRAM is unavailable
 #define JPG_MIN_SIZE 40000
@@ -67,6 +68,7 @@ typedef struct uvc_dev_s {
     bool if_streaming;
     bool disconnected;
     bool idle_stopping;
+    uint64_t capture_session;
     unsigned clients;
     unsigned frame_users;
     int active_frame_index;                        // Only used for if_streaming is true
@@ -85,6 +87,7 @@ typedef struct {
 
 static uvc_dev_obj_t p_uvc_dev_obj = {0};
 static SemaphoreHandle_t devices_lock;
+static uint64_t last_capture_session;
 
 /* Caller holds devices_lock. Retired devices keep their ID until their users leave. */
 static uvc_dev_t *find_device(int index)
@@ -178,7 +181,12 @@ static esp_err_t uvc_cleanup_stream(uvc_dev_t *dev)
     xSemaphoreTake(devices_lock, portMAX_DELAY);
     const bool was_streaming = dev->if_streaming;
     dev->if_streaming = false;
+    const uint64_t session = dev->capture_session;
+    dev->capture_session = 0;
     xSemaphoreGive(devices_lock);
+    if (session != 0) {
+        balloon_observer_gap(dev->index, session, true);
+    }
     if (dev->stream == NULL) {
         return ESP_OK;
     }
@@ -384,6 +392,9 @@ static void uvc_task(void *arg)
             dev->active_frame_index = frame_index;
             dev->idle_stopping = false;
             dev->if_streaming = !dev->disconnected;
+            if (dev->if_streaming) {
+                dev->capture_session = ++last_capture_session;
+            }
             xSemaphoreGive(devices_lock);
         }
     }
@@ -483,6 +494,9 @@ void stream_callback(const uvc_host_stream_event_data_t *event, void *user_ctx)
     uvc_dev_t *dev = (uvc_dev_t *)user_ctx;
     switch (event->type) {
     case UVC_HOST_TRANSFER_ERROR:
+        xSemaphoreTake(devices_lock, portMAX_DELAY);
+        balloon_observer_gap(dev->index, dev->capture_session, false);
+        xSemaphoreGive(devices_lock);
         ESP_LOGE(TAG, "Cam[%d] USB error", dev->index);
         break;
     case UVC_HOST_DEVICE_DISCONNECTED:
@@ -490,15 +504,22 @@ void stream_callback(const uvc_host_stream_event_data_t *event, void *user_ctx)
         xSemaphoreTake(devices_lock, portMAX_DELAY);
         if (!dev->disconnected) {
             dev->disconnected = true;
+            balloon_observer_gap(dev->index, dev->capture_session, true);
             --p_uvc_dev_obj.uvc_dev_num;
             xEventGroupSetBits(dev->event_group, EVENT_DISCONNECT);
         }
         xSemaphoreGive(devices_lock);
         break;
     case UVC_HOST_FRAME_BUFFER_OVERFLOW:
+        xSemaphoreTake(devices_lock, portMAX_DELAY);
+        balloon_observer_gap(dev->index, dev->capture_session, false);
+        xSemaphoreGive(devices_lock);
         ESP_LOGW(TAG, "Cam[%d] Frame buffer overflow", dev->index);
         break;
     case UVC_HOST_FRAME_BUFFER_UNDERFLOW:
+        xSemaphoreTake(devices_lock, portMAX_DELAY);
+        balloon_observer_gap(dev->index, dev->capture_session, false);
+        xSemaphoreGive(devices_lock);
         ESP_LOGD(TAG, "Cam[%d] Frame buffer underflow", dev->index);
         break;
     default:
@@ -544,6 +565,11 @@ bool frame_callback(const uvc_host_frame_t *frame, void *user_ctx)
     default:
         ESP_LOGI(TAG, "Unsupported format!");
         break;
+    }
+    if (frame->vs_format.format == UVC_VS_FORMAT_MJPEG && frame->vs_format.h_res == 640 &&
+        frame->vs_format.v_res == 480) {
+        const size_t length = frame->data_len <= frame->data_buffer_len ? frame->data_len : 0;
+        balloon_observer_frame(dev->index, dev->capture_session, frame->data, length, now_us);
     }
     const bool drop = xQueueSend(dev->frame_queue, &frame, 0) != pdPASS;
     xSemaphoreGive(devices_lock);
@@ -766,4 +792,19 @@ esp_err_t app_uvc_stream_return(app_uvc_stream_client_t *client, uvc_host_frame_
     --client->frame_users;
     xSemaphoreGive(devices_lock);
     return err;
+}
+
+uint64_t app_uvc_vga_session(int index)
+{
+    uint64_t session = 0;
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
+    uvc_dev_t *dev = find_device(index);
+    if (dev && dev->if_streaming && !dev->disconnected) {
+        const uvc_host_frame_info_t *mode = &dev->frame_info[dev->active_frame_index];
+        if (mode->h_res == 640 && mode->v_res == 480 && mode->format == UVC_VS_FORMAT_MJPEG) {
+            session = dev->capture_session;
+        }
+    }
+    xSemaphoreGive(devices_lock);
+    return session;
 }

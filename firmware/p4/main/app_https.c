@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -11,6 +12,7 @@
 #include "esp_log.h"
 #include "esp_http_server.h"
 #include "app_uvc.h"
+#include "balloon_observer.h"
 #include "esp_spiffs.h"
 #include "esp_system.h"
 #include "esp_heap_caps.h"
@@ -535,6 +537,67 @@ static esp_err_t lina_system_handler(httpd_req_t *req)
     return httpd_resp_send(req, response, length);
 }
 
+static bool read_balloon_parameter(const char *query, const char *key, int *number)
+{
+    char value[12];
+    if (httpd_query_key_value(query, key, value, sizeof(value)) != ESP_OK) {
+        return false;
+    }
+    char *end;
+    long parsed = strtol(value, &end, 10);
+    if (end == value || *end != '\0' || parsed < 0 || parsed > UINT8_MAX) {
+        return false;
+    }
+    *number = (int)parsed;
+    return true;
+}
+
+static esp_err_t post_balloon_reference(httpd_req_t *req)
+{
+    char query[112];
+    int camera, x, y, bed_left, bed_right;
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        !read_balloon_parameter(query, "camera", &camera) ||
+        !read_balloon_parameter(query, "x", &x) ||
+        !read_balloon_parameter(query, "y", &y) ||
+        !read_balloon_parameter(query, "bed_left", &bed_left) ||
+        !read_balloon_parameter(query, "bed_right", &bed_right)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid balloon reference parameters");
+    }
+    const uint64_t session = app_uvc_vga_session(camera);
+    if (session == 0) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Activate a 640x480 MJPEG stream first");
+    }
+    esp_err_t err = balloon_observer_reference(camera, session, x, y, bed_left, bed_right);
+    if (err != ESP_OK) {
+        return httpd_resp_send_err(req, err == ESP_ERR_INVALID_ARG ? HTTPD_400_BAD_REQUEST :
+                                   HTTPD_500_INTERNAL_SERVER_ERROR, "Balloon reference not available");
+    }
+    if (app_uvc_vga_session(camera) != session) {
+        balloon_observer_gap(camera, session, true);
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Camera stream changed");
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"state\":\"reference_pending\"}");
+}
+
+static esp_err_t get_balloon_status(httpd_req_t *req)
+{
+    const balloon_observer_status_t status = balloon_observer_status();
+    char response[256];
+    int length = snprintf(response, sizeof(response),
+                          "{\"state\":\"%s\",\"camera\":%d,\"age_us\":%" PRId64
+                          ",\"present\":%s,\"area\":%u,\"bbox\":[%d,%d,%d,%d]}",
+                          status.state, status.camera, status.age_us, status.present ? "true" : "false",
+                          status.area, status.x, status.y, status.width, status.height);
+    if (length < 0 || (size_t)length >= sizeof(response)) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Balloon status format error");
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, response, length);
+}
+
 static esp_err_t start_webserver(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
@@ -542,6 +605,7 @@ static esp_err_t start_webserver(void)
     config.task_priority = 10;
     config.lru_purge_enable = true;
     config.max_open_sockets = 7;
+    config.max_uri_handlers = 9;
     /* Use the URI wildcard matching function in order to
      * allow the same handler to respond to multiple different
      * target URIs which match the wildcard scheme */
@@ -574,6 +638,13 @@ static esp_err_t start_webserver(void)
         .user_ctx = NULL
     };
 
+    const httpd_uri_t reference_post = {
+        .uri = "/api/balloon/reference", .method = HTTP_POST, .handler = post_balloon_reference,
+    };
+    const httpd_uri_t balloon_get = {
+        .uri = "/api/balloon", .method = HTTP_GET, .handler = get_balloon_status,
+    };
+
     httpd_uri_t static_handler = {
         .uri = "*",
         .method = HTTP_GET,
@@ -603,6 +674,10 @@ static esp_err_t start_webserver(void)
         httpd_register_uri_handler(s_server, &api_404_get);
         httpd_register_uri_handler(s_server, &stream_get);
         httpd_register_uri_handler(s_server, &system_get);
+        if (httpd_register_uri_handler(s_server, &reference_post) != ESP_OK ||
+            httpd_register_uri_handler(s_server, &balloon_get) != ESP_OK) {
+            ESP_LOGE(TAG, "Could not register balloon observation endpoints");
+        }
         httpd_register_uri_handler(s_server, &static_handler);
     } else {
         goto exit;

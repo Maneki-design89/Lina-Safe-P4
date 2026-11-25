@@ -40,6 +40,8 @@ void app_uvc_stream_release(app_uvc_stream_client_t *client, bool stop_when_idle
 esp_err_t app_uvc_stream_next(app_uvc_stream_client_t *client, uvc_host_frame_t **frame);
 esp_err_t app_uvc_stream_return(app_uvc_stream_client_t *client, uvc_host_frame_t *frame);
 
+uint64_t app_uvc_vga_session(int index);
+
 esp_err_t app_uvc_init(void);
 
 #ifdef __cplusplus

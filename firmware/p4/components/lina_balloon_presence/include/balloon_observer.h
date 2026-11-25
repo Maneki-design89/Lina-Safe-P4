@@ -1,0 +1,30 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    const char *state;
+    int camera;
+    int64_t age_us;
+    int x, y, width, height;
+    unsigned area;
+    bool present;
+} balloon_observer_status_t;
+
+/* Configure from the HTTP server task. The next valid frame becomes the reference. */
+esp_err_t balloon_observer_reference(int camera, uint64_t session, int x, int y, int bed_left, int bed_right);
+balloon_observer_status_t balloon_observer_status(void);
+void balloon_observer_frame(int camera, uint64_t session, const uint8_t *jpeg, size_t length, int64_t received_us);
+void balloon_observer_gap(int camera, uint64_t session, bool stream_ended);
+
+#ifdef __cplusplus
+}
+#endif
