@@ -1,4 +1,4 @@
-name: LINA P4 V01 / ESP-IDF 6.1 Windows Cross-Build
+name: LINA P4 V01 Camera Stability / ESP-IDF 6.1 Windows Cross-Build
 
 # Deliberately manual-only: no automatic paid runner minutes on pushes.
 on:
@@ -63,7 +63,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: lina-p4-v01-build-report
+          name: lina-p4-v01-camera-stability-build-report
           path: |
             p4-test-output/build.log
             p4-test-output/build-report.json
@@ -76,7 +76,7 @@ jobs:
       - name: Preserve validated test binary
         uses: actions/upload-artifact@v4
         with:
-          name: lina-p4-v01-test-only-do-not-flash
+          name: lina-p4-v01-camera-stability-test-only-do-not-flash
           path: p4-test-output/lina_p4_basis.bin
           if-no-files-found: error
           retention-days: 3

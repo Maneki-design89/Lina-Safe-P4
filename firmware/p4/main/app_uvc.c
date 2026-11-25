@@ -52,8 +52,9 @@ static const char *uvc_format_to_str(int format)
 #define EVENT_DISCONNECT ((1 << 2))
 #define EVENT_START      ((1 << 3))
 #define EVENT_STOP       ((1 << 4))
+#define EVENT_IDLE       ((1 << 5))
 
-#define EVENT_ALL          (EVENT_DISCONNECT | EVENT_START | EVENT_STOP)
+#define EVENT_ALL          (EVENT_DISCONNECT | EVENT_START | EVENT_STOP | EVENT_IDLE)
 typedef struct uvc_dev_s {
     uint8_t index;
     uint16_t dev_addr;
@@ -64,6 +65,9 @@ typedef struct uvc_dev_s {
     EventGroupHandle_t event_group;
     QueueHandle_t frame_queue;
     bool if_streaming;
+    bool disconnected;
+    unsigned clients;
+    unsigned frame_users;
     int active_frame_index;                        // Only used for if_streaming is true
     int require_frame_index;
     int64_t last_frame_time_us;
@@ -79,6 +83,44 @@ typedef struct {
 } uvc_dev_obj_t;
 
 static uvc_dev_obj_t p_uvc_dev_obj = {0};
+static SemaphoreHandle_t devices_lock;
+
+/* Caller holds devices_lock. Retired devices keep their ID until their users leave. */
+static uvc_dev_t *find_device(int index)
+{
+    uvc_dev_t *dev;
+    SLIST_FOREACH(dev, &p_uvc_dev_obj.uvc_devices_list, list_entry) {
+        if (dev->index == index) {
+            return dev;
+        }
+    }
+    return NULL;
+}
+
+static float camera_fps(const uvc_host_frame_info_t *mode)
+{
+    if (mode->format == UVC_VS_FORMAT_MJPEG && mode->h_res == 640 && mode->v_res == 480) {
+        /* 100 ns interval units; cameras round 1/15 s in either direction. */
+        const uint32_t interval_15_fps = 666666;
+        if (mode->interval_type == 0) {
+            const uint32_t min = mode->interval_min;
+            const uint32_t max = mode->interval_max;
+            const uint32_t step = mode->interval_step;
+            for (uint32_t interval = interval_15_fps; interval <= interval_15_fps + 1; ++interval) {
+                if (interval >= min && interval <= max && (step == 0 || (interval - min) % step == 0)) {
+                    return UVC_DESC_DWFRAMEINTERVAL_TO_FPS(interval);
+                }
+            }
+        } else {
+            for (unsigned i = 0; i < mode->interval_type && i < CONFIG_UVC_INTERVAL_ARRAY_SIZE; ++i) {
+                if (mode->interval[i] == interval_15_fps || mode->interval[i] == interval_15_fps + 1) {
+                    return UVC_DESC_DWFRAMEINTERVAL_TO_FPS(mode->interval[i]);
+                }
+            }
+        }
+    }
+    return UVC_DESC_DWFRAMEINTERVAL_TO_FPS(mode->default_interval);
+}
 
 static esp_err_t uvc_open(uvc_dev_t *dev, int frame_index);
 static esp_err_t uvc_cleanup_stream(uvc_dev_t *dev);
@@ -131,16 +173,16 @@ static int uvc_get_frame_buffer_count(size_t frame_size)
 
 static esp_err_t uvc_cleanup_stream(uvc_dev_t *dev)
 {
-    if (dev == NULL || dev->stream == NULL) {
-        if (dev) {
-            dev->if_streaming = false;
-        }
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
+    const bool was_streaming = dev->if_streaming;
+    dev->if_streaming = false;
+    xSemaphoreGive(devices_lock);
+    if (dev->stream == NULL) {
         return ESP_OK;
     }
 
     esp_err_t final_err = ESP_OK;
-
-    if (dev->if_streaming) {
+    if (was_streaming) {
         esp_err_t err = uvc_host_stream_stop(dev->stream);
         if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
             ESP_LOGW(TAG, "Cam[%d] stream_stop failed: %s", dev->index, esp_err_to_name(err));
@@ -158,7 +200,10 @@ static esp_err_t uvc_cleanup_stream(uvc_dev_t *dev)
 
     esp_err_t close_err = ESP_FAIL;
     for (int i = 0; i < 3; i++) {
-        close_err = uvc_host_stream_close(dev->stream);
+        xSemaphoreTake(devices_lock, portMAX_DELAY);
+        const bool frames_in_use = dev->frame_users != 0;
+        xSemaphoreGive(devices_lock);
+        close_err = frames_in_use ? ESP_ERR_INVALID_STATE : uvc_host_stream_close(dev->stream);
         if (close_err == ESP_OK) {
             break;
         }
@@ -172,7 +217,6 @@ static esp_err_t uvc_cleanup_stream(uvc_dev_t *dev)
     }
 
     dev->stream = NULL;
-    dev->if_streaming = false;
     return final_err;
 }
 
@@ -220,43 +264,70 @@ static void uvc_task(void *arg)
     uvc_dev_t *dev = (uvc_dev_t *)arg;
     dev->event_group = xEventGroupCreate();
     dev->frame_queue = xQueueCreate(2, sizeof(uvc_host_frame_t *));
+    if (dev->event_group == NULL || dev->frame_queue == NULL) {
+        ESP_LOGE(TAG, "Cannot allocate camera event group or frame queue");
+        goto delete_device;
+    }
+
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
+    int index = 0;
+    while (index <= UINT8_MAX && find_device(index) != NULL) {
+        ++index;
+    }
+    if (index > UINT8_MAX) {
+        xSemaphoreGive(devices_lock);
+        goto delete_device;
+    }
+    dev->index = index;
     SLIST_INSERT_HEAD(&p_uvc_dev_obj.uvc_devices_list, dev, list_entry);
     p_uvc_dev_obj.uvc_dev_num++;
+    xSemaphoreGive(devices_lock);
 
-    bool exit = false;
-    while (!exit) {
-        EventBits_t uxBits = xEventGroupWaitBits(dev->event_group, EVENT_ALL, pdTRUE, pdFALSE, portMAX_DELAY);
+    bool start_pending = false;
+    while (true) {
+        TickType_t wait = !dev->if_streaming && dev->stream != NULL ? pdMS_TO_TICKS(1000) : portMAX_DELAY;
+        EventBits_t uxBits = xEventGroupWaitBits(dev->event_group, EVENT_ALL, pdTRUE, pdFALSE, wait);
+        if (uxBits & EVENT_DISCONNECT) {
+            break;
+        }
+
+        xSemaphoreTake(devices_lock, portMAX_DELAY);
+        const bool idle = (uxBits & EVENT_IDLE) && dev->clients == 0;
+        const int frame_index = dev->require_frame_index;
+        xSemaphoreGive(devices_lock);
 
         if (uxBits & EVENT_STOP) {
-            ESP_LOGI(TAG, "uvc end to stream");
-            esp_err_t err = uvc_cleanup_stream(dev);
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "Cam[%d] cleanup on stop failed: %s", dev->index, esp_err_to_name(err));
-            }
+            start_pending = false;
         }
-
-        if (uxBits & EVENT_DISCONNECT) {
-            esp_err_t err = uvc_cleanup_stream(dev);
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "Cam[%d] cleanup on disconnect failed: %s", dev->index, esp_err_to_name(err));
-            }
-            exit = true;
-            continue;
-        }
-
         if (uxBits & EVENT_START) {
+            start_pending = true;
+        }
+        if ((uxBits & EVENT_STOP) || idle || uxBits == 0) {
+            esp_err_t err = uvc_cleanup_stream(dev);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "Cam[%d] cleanup needs retry: %s", dev->index, esp_err_to_name(err));
+            }
+        }
+
+        if (start_pending) {
+            if (dev->if_streaming && dev->active_frame_index == frame_index) {
+                start_pending = false;
+                continue;
+            }
             if (dev->if_streaming || dev->stream != NULL) {
                 ESP_LOGW(TAG, "Cam[%d] start requested while stream exists, resetting stream first", dev->index);
                 esp_err_t err = uvc_cleanup_stream(dev);
                 if (err != ESP_OK) {
                     ESP_LOGE(TAG, "Cam[%d] cleanup before start failed: %s", dev->index, esp_err_to_name(err));
-                    continue;
+                    if (dev->stream != NULL) {
+                        continue;
+                    }
                 }
                 vTaskDelay(pdMS_TO_TICKS(20));
             }
 
-            int frame_index = dev->require_frame_index;
-            if (frame_index < 0 || frame_index >= dev->frame_info_num) {
+            start_pending = false;
+            if (frame_index < 0 || (size_t)frame_index >= dev->frame_info_num) {
                 ESP_LOGE(TAG, "Cam[%d] invalid frame index: %d", dev->index, frame_index);
                 continue;
             }
@@ -280,7 +351,7 @@ static void uvc_task(void *arg)
             uvc_host_stream_format_t vs_format = {
                 .h_res = dev->frame_info[frame_index].h_res,
                 .v_res = dev->frame_info[frame_index].v_res,
-                .fps = UVC_DESC_DWFRAMEINTERVAL_TO_FPS(dev->frame_info[frame_index].default_interval),
+                .fps = camera_fps(&dev->frame_info[frame_index]),
                 .format = dev->frame_info[frame_index].format
             };
             err = uvc_host_stream_format_select(dev->stream, &vs_format);
@@ -291,27 +362,46 @@ static void uvc_task(void *arg)
             }
 
             ESP_LOGI(TAG, "uvc begin to stream");
-            dev->last_frame_time_us = 0;
             err = uvc_host_stream_start(dev->stream);
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "Cam[%d] stream_start failed: %s", dev->index, esp_err_to_name(err));
                 (void)uvc_cleanup_stream(dev);
                 continue;
             }
-            dev->if_streaming = true;
+            xSemaphoreTake(devices_lock, portMAX_DELAY);
+            dev->last_frame_time_us = 0;
+            dev->active_frame_index = frame_index;
+            dev->if_streaming = !dev->disconnected;
+            xSemaphoreGive(devices_lock);
         }
     }
 
-    // Clean up
-    ESP_LOGI(TAG, "uvc task delete");
-    (void)uvc_cleanup_stream(dev);
-    vQueueDelete(dev->frame_queue);
-    SLIST_REMOVE(&p_uvc_dev_obj.uvc_devices_list, dev, uvc_dev_s, list_entry);
-    p_uvc_dev_obj.uvc_dev_num--;
-    free(dev);
+    // The driver context and queue must outlive both close and every HTTP client.
+    while (dev->stream != NULL) {
+        (void)uvc_cleanup_stream(dev);
+        if (dev->stream != NULL) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+    while (true) {
+        xSemaphoreTake(devices_lock, portMAX_DELAY);
+        if (dev->clients == 0) {
+            SLIST_REMOVE(&p_uvc_dev_obj.uvc_devices_list, dev, uvc_dev_s, list_entry);
+            xSemaphoreGive(devices_lock);
+            break;
+        }
+        xSemaphoreGive(devices_lock);
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
 
-    // Create a task to open the device
-    // Open device make Hotplug
+delete_device:
+    if (dev->frame_queue != NULL) {
+        vQueueDelete(dev->frame_queue);
+    }
+    if (dev->event_group != NULL) {
+        vEventGroupDelete(dev->event_group);
+    }
+    free(dev);
     vTaskDelete(NULL);
 }
 
@@ -326,18 +416,17 @@ void driver_event_cb(const uvc_host_driver_event_data_t *event, void *user_ctx)
         dev = (uvc_dev_t *)calloc(1, sizeof(uvc_dev_t) + (event->device_connected.frame_info_num) * sizeof(uvc_host_frame_info_t));
         assert(dev != NULL);
 
-        dev->index = p_uvc_dev_obj.uvc_dev_num;
         dev->dev_addr = event->device_connected.dev_addr;
         dev->uvc_stream_index = event->device_connected.uvc_stream_index;
         dev->frame_info_num = event->device_connected.frame_info_num;
-        ESP_LOGI(TAG, "Cam[%d] uvc_stream_index = %d", dev->index, dev->uvc_stream_index);
+        ESP_LOGI(TAG, "USB address %u, UVC stream %u", dev->dev_addr, dev->uvc_stream_index);
 
         uvc_host_frame_info_t *frame_info = (uvc_host_frame_info_t *)calloc(dev->frame_info_num, sizeof(uvc_host_frame_info_t));
         assert(frame_info);
 
         esp_err_t err = uvc_host_get_frame_list(dev->dev_addr, dev->uvc_stream_index, (uvc_host_frame_info_t (*)[])frame_info, &dev->frame_info_num);
         if (err != ESP_OK) {
-            ESP_LOGE(TAG, "Cam[%d] get frame list failed: %s", dev->index, esp_err_to_name(err));
+            ESP_LOGE(TAG, "USB device %u get frame list failed: %s", dev->dev_addr, esp_err_to_name(err));
             free(frame_info);
             free(dev);
             dev = NULL;
@@ -349,10 +438,10 @@ void driver_event_cb(const uvc_host_driver_event_data_t *event, void *user_ctx)
             if (frame_info[i].format == UVC_VS_FORMAT_MJPEG) {
                 dev->frame_info[pick_frame_info_num] = frame_info[i];
                 pick_frame_info_num++;
-                ESP_LOGI(TAG, "Pick Cam[%d] %s %u*%u@%.1ffps", dev->index, format_str, frame_info[i].h_res, frame_info[i].v_res,
+                ESP_LOGI(TAG, "Pick USB device %u %s %u*%u@%.1ffps", dev->dev_addr, format_str, frame_info[i].h_res, frame_info[i].v_res,
                          UVC_DESC_DWFRAMEINTERVAL_TO_FPS(frame_info[i].default_interval));
             } else {
-                ESP_LOGI(TAG, "Drop Cam[%d] %s %u*%u@%.1ffps", dev->index, format_str, frame_info[i].h_res, frame_info[i].v_res,
+                ESP_LOGI(TAG, "Drop USB device %u %s %u*%u@%.1ffps", dev->dev_addr, format_str, frame_info[i].h_res, frame_info[i].v_res,
                          UVC_DESC_DWFRAMEINTERVAL_TO_FPS(frame_info[i].default_interval));
             }
         }
@@ -360,7 +449,7 @@ void driver_event_cb(const uvc_host_driver_event_data_t *event, void *user_ctx)
 
         free(frame_info);
         if (pick_frame_info_num == 0) {
-            ESP_LOGE(TAG, "Not supported FORMAT_MJPEG, destroy cam[%d]", dev->index);
+            ESP_LOGE(TAG, "Not supported FORMAT_MJPEG, ignore USB device %u", dev->dev_addr);
             free(dev);
             dev = NULL;
             return;
@@ -371,7 +460,10 @@ void driver_event_cb(const uvc_host_driver_event_data_t *event, void *user_ctx)
         break;
     }
 
-    xTaskCreate(uvc_task, "uvc_task", 4096, dev, 5, NULL);
+    if (dev != NULL && xTaskCreate(uvc_task, "uvc_task", 4096, dev, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Cannot create camera task");
+        free(dev);
+    }
 }
 
 void stream_callback(const uvc_host_stream_event_data_t *event, void *user_ctx)
@@ -383,7 +475,13 @@ void stream_callback(const uvc_host_stream_event_data_t *event, void *user_ctx)
         break;
     case UVC_HOST_DEVICE_DISCONNECTED:
         ESP_LOGW(TAG, "Cam[%d] disconnected", dev->index);
-        xEventGroupSetBits(dev->event_group, EVENT_DISCONNECT);
+        xSemaphoreTake(devices_lock, portMAX_DELAY);
+        if (!dev->disconnected) {
+            dev->disconnected = true;
+            --p_uvc_dev_obj.uvc_dev_num;
+            xEventGroupSetBits(dev->event_group, EVENT_DISCONNECT);
+        }
+        xSemaphoreGive(devices_lock);
         break;
     case UVC_HOST_FRAME_BUFFER_OVERFLOW:
         ESP_LOGW(TAG, "Cam[%d] Frame buffer overflow", dev->index);
@@ -400,6 +498,11 @@ void stream_callback(const uvc_host_stream_event_data_t *event, void *user_ctx)
 bool frame_callback(const uvc_host_frame_t *frame, void *user_ctx)
 {
     uvc_dev_t *dev = (uvc_dev_t *)user_ctx;
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
+    if (!dev->if_streaming || dev->disconnected) {
+        xSemaphoreGive(devices_lock);
+        return true;
+    }
     int64_t now_us = esp_timer_get_time();
     float fps = 0.0f;
     float interval_ms = 0.0f;
@@ -430,13 +533,10 @@ bool frame_callback(const uvc_host_frame_t *frame, void *user_ctx)
         ESP_LOGI(TAG, "Unsupported format!");
         break;
     }
-    if (xQueueSend(dev->frame_queue, &frame, 0) != pdPASS) {
-        // drop frame
-        return true;
-    }
-
-    // If we return false from this callback, we must return the frame with uvc_host_frame_return(stream, frame);
-    return false;
+    const bool drop = xQueueSend(dev->frame_queue, &frame, 0) != pdPASS;
+    xSemaphoreGive(devices_lock);
+    // false transfers ownership to the HTTP consumer or the cleanup path.
+    return drop;
 }
 
 static esp_err_t uvc_open(uvc_dev_t *dev, int frame_index)
@@ -462,7 +562,7 @@ static esp_err_t uvc_open(uvc_dev_t *dev, int frame_index)
         .vs_format = {
             .h_res = dev->frame_info[frame_index].h_res,
             .v_res = dev->frame_info[frame_index].v_res,
-            .fps = UVC_DESC_DWFRAMEINTERVAL_TO_FPS(dev->frame_info[frame_index].default_interval),
+            .fps = camera_fps(&dev->frame_info[frame_index]),
             .format = dev->frame_info[frame_index].format,
         },
         .advanced = {
@@ -489,12 +589,13 @@ static esp_err_t uvc_open(uvc_dev_t *dev, int frame_index)
     uvc_host_desc_print(dev->stream);
 #endif
 
-    dev->active_frame_index = frame_index;
     return ESP_OK;
 }
 
 esp_err_t app_uvc_init(void)
 {
+    devices_lock = xSemaphoreCreateMutex();
+    ESP_ERROR_CHECK(devices_lock != NULL ? ESP_OK : ESP_ERR_NO_MEM);
     BaseType_t task_created = xTaskCreate(usb_lib_task, "usb_lib", 4096, xTaskGetCurrentTaskHandle(), 15, NULL);
     assert(task_created == pdPASS);
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -513,25 +614,22 @@ esp_err_t app_uvc_init(void)
 
 esp_err_t app_uvc_control_dev_by_index(int index, bool if_open, int resolution_index)
 {
-    uvc_dev_t *dev;
-    SLIST_FOREACH(dev, &p_uvc_dev_obj.uvc_devices_list, list_entry) {
-        if (dev->index == index) {
-            ESP_LOGI(TAG, "find uvc device");
-            goto find_dev;
-        }
-    }
-
-    return ESP_ERR_NOT_FOUND;
-
-find_dev:
-    if (if_open) {
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
+    uvc_dev_t *dev = find_device(index);
+    esp_err_t result = ESP_OK;
+    if (dev == NULL || dev->disconnected) {
+        result = ESP_ERR_NOT_FOUND;
+    } else if (if_open && (resolution_index < 0 || (size_t)resolution_index >= dev->frame_info_num)) {
+        result = ESP_ERR_INVALID_ARG;
+    } else if (if_open) {
         dev->require_frame_index = resolution_index;
         xEventGroupSetBits(dev->event_group, EVENT_START);
-    } else {
+    } else if (dev->clients == 0) {
+        // A viewer closes its HTTP stream separately. Deactivation must not stop other viewers.
         xEventGroupSetBits(dev->event_group, EVENT_STOP);
     }
-
-    return ESP_OK;
+    xSemaphoreGive(devices_lock);
+    return result;
 }
 
 esp_err_t app_uvc_get_dev_frame_info(int index, uvc_dev_info_t **dev_info)
@@ -539,22 +637,23 @@ esp_err_t app_uvc_get_dev_frame_info(int index, uvc_dev_info_t **dev_info)
     ESP_RETURN_ON_FALSE(dev_info != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid pointer");
     *dev_info = NULL;
 
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
     uvc_dev_t *dev;
-    int i = 0;
     SLIST_FOREACH(dev, &p_uvc_dev_obj.uvc_devices_list, list_entry) {
-        if (i == index) {
-            goto find_dev;
-        } else {
-            i++;
+        if (!dev->disconnected && index-- == 0) {
+            break;
         }
     }
-
-    return ESP_ERR_NOT_FOUND;
-
-find_dev:
+    if (dev == NULL) {
+        xSemaphoreGive(devices_lock);
+        return ESP_ERR_NOT_FOUND;
+    }
     size_t info_size = sizeof(uvc_dev_info_t) + dev->frame_info_num * sizeof(uvc_resolution_t);
-    uvc_dev_info_t *info = (uvc_dev_info_t *)calloc(1, info_size);
-    ESP_RETURN_ON_FALSE(info != NULL, ESP_ERR_NO_MEM, TAG, "Failed to allocate device frame info");
+    uvc_dev_info_t *info = calloc(1, info_size);
+    if (info == NULL) {
+        xSemaphoreGive(devices_lock);
+        return ESP_ERR_NO_MEM;
+    }
 
     info->index  = dev->index;
     info->if_streaming = dev->if_streaming;
@@ -567,6 +666,7 @@ find_dev:
     }
 
     *dev_info = info;
+    xSemaphoreGive(devices_lock);
     return ESP_OK;
 }
 
@@ -578,35 +678,75 @@ void app_uvc_free_dev_frame_info(uvc_dev_info_t *dev_info)
 esp_err_t app_uvc_get_connect_dev_num(int *num)
 {
     ESP_RETURN_ON_FALSE(num != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid pointer");
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
     *num = p_uvc_dev_obj.uvc_dev_num;
+    xSemaphoreGive(devices_lock);
     return ESP_OK;
 }
 
-uvc_host_frame_t *app_uvc_get_frame_by_index(int index)
+app_uvc_stream_client_t *app_uvc_stream_acquire(int index)
 {
-    uvc_host_frame_t *frame = NULL;
-    uvc_dev_t *dev;
-    SLIST_FOREACH(dev, &p_uvc_dev_obj.uvc_devices_list, list_entry) {
-        if (dev->index == index) {
-            if (xQueueReceive(dev->frame_queue, &frame, pdMS_TO_TICKS(1000)) == pdTRUE) {
-                return frame;
-            } else {
-                return NULL;
-            }
-        }
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
+    uvc_dev_t *dev = find_device(index);
+    if (dev != NULL && !dev->disconnected) {
+        ++dev->clients;
+    } else {
+        dev = NULL;
     }
-    return NULL;
+    xSemaphoreGive(devices_lock);
+    return dev;
 }
 
-esp_err_t app_uvc_return_frame_by_index(int index, uvc_host_frame_t *frame)
+void app_uvc_stream_release(app_uvc_stream_client_t *client, bool stop_when_idle)
 {
-    ESP_RETURN_ON_FALSE(frame != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid frame pointer");
-
-    uvc_dev_t *dev;
-    SLIST_FOREACH(dev, &p_uvc_dev_obj.uvc_devices_list, list_entry) {
-        if (dev->index == index) {
-            return uvc_host_frame_return(dev->stream, frame);
-        }
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
+    if (--client->clients == 0 && stop_when_idle && !client->disconnected) {
+        xEventGroupSetBits(client->event_group, EVENT_IDLE);
     }
-    return ESP_ERR_NOT_FOUND;
+    xSemaphoreGive(devices_lock);
+}
+
+esp_err_t app_uvc_stream_next(app_uvc_stream_client_t *client, uvc_host_frame_t **frame)
+{
+    *frame = NULL;
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
+    if (client->disconnected) {
+        xSemaphoreGive(devices_lock);
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (!client->if_streaming) {
+        xSemaphoreGive(devices_lock);
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        return ESP_ERR_TIMEOUT;
+    }
+
+    ++client->frame_users;
+    xSemaphoreGive(devices_lock);
+    const bool received = xQueueReceive(client->frame_queue, frame, pdMS_TO_TICKS(1000)) == pdTRUE;
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
+    const bool disconnected = client->disconnected;
+    const bool available = client->if_streaming && !disconnected;
+    if (!received) {
+        --client->frame_users;
+    }
+    xSemaphoreGive(devices_lock);
+
+    if (received) {
+        if (available) {
+            return ESP_OK;
+        }
+        (void)app_uvc_stream_return(client, *frame);
+        *frame = NULL;
+    }
+    return disconnected ? ESP_ERR_NOT_FOUND : ESP_ERR_TIMEOUT;
+}
+
+esp_err_t app_uvc_stream_return(app_uvc_stream_client_t *client, uvc_host_frame_t *frame)
+{
+    // frame_users keeps the negotiated stream alive until the driver sees the return.
+    esp_err_t err = uvc_host_frame_return(client->stream, frame);
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
+    --client->frame_users;
+    xSemaphoreGive(devices_lock);
+    return err;
 }

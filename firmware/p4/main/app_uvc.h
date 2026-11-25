@@ -33,9 +33,12 @@ void app_uvc_free_dev_frame_info(uvc_dev_info_t *dev_info);
 
 esp_err_t app_uvc_get_connect_dev_num(int *num);
 
-uvc_host_frame_t *app_uvc_get_frame_by_index(int index);
+typedef struct uvc_dev_s app_uvc_stream_client_t;
 
-esp_err_t app_uvc_return_frame_by_index(int index, uvc_host_frame_t *frame);
+app_uvc_stream_client_t *app_uvc_stream_acquire(int index);
+void app_uvc_stream_release(app_uvc_stream_client_t *client, bool stop_when_idle);
+esp_err_t app_uvc_stream_next(app_uvc_stream_client_t *client, uvc_host_frame_t **frame);
+esp_err_t app_uvc_stream_return(app_uvc_stream_client_t *client, uvc_host_frame_t *frame);
 
 esp_err_t app_uvc_init(void);
 
