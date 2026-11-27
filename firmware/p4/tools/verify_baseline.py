@@ -7,10 +7,14 @@ parser.add_argument("--camera-stream-stability", action="store_true",
                     help="allow the three V01 camera/HTTP files changed on this branch")
 parser.add_argument("--local-wifi-secrets", action="store_true",
                     help="allow the V01 project startup and Wi-Fi credential-source changes")
+parser.add_argument("--integrated-frame-identity", action="store_true",
+                    help="allow the integrated parser registration and identified recording page")
 args = parser.parse_args()
 overlay = {"main/app_uvc.c", "main/app_uvc.h", "main/app_https.c"} if args.camera_stream_stability else set()
 if args.local_wifi_secrets:
     overlay.update({"CMakeLists.txt", "main/app_wifi.c"})
+if args.integrated_frame_identity:
+    overlay.update({"main/CMakeLists.txt", "spiffs/record.html"})
 root=pathlib.Path(__file__).resolve().parents[1]
 hashes=json.loads((root/'docs/INCLUDED_SHA256.json').read_text(encoding='utf-8'))
 failed=[]

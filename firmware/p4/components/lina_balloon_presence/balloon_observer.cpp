@@ -20,6 +20,7 @@ constexpr unsigned height = 480;
 constexpr size_t stride = width * 3;
 constexpr size_t decoded_size = stride * height;
 constexpr int64_t freshness_us = 500000;
+constexpr int64_t reference_timeout_us = 2000000;
 
 struct Job {
     uint64_t revision;
@@ -45,8 +46,10 @@ struct Observer {
     int camera = -1;
     uint64_t session = 0;
     uint64_t revision = 0;
-    uint64_t sequence = 0;
-    int64_t last_us = -1;
+    uint64_t sequence = 0, result_sequence = 0;
+    int64_t last_us = -1, reference_deadline_us = 0;
+    int64_t decode_us = -1, detection_us = -1, processing_us = -1;
+    unsigned decode_errors = 0, busy_skips = 0;
     const char *state = "uncalibrated";
     lina::BalloonCalibration geometry{};
     Job job{};
@@ -84,6 +87,19 @@ const char *state_name(lina::BalloonState state)
     return "invalid_frame";
 }
 
+// Caller holds the observer lock. Pending work cannot publish after expiry.
+void expire_reference(Observer &work, int64_t now_us)
+{
+    if (work.armed && work.reference_needed && now_us >= work.reference_deadline_us) {
+        ++work.revision;
+        work.pending = false;
+        work.armed = false;
+        work.last_us = -1;
+        work.result = {};
+        work.state = "reference_timeout";
+    }
+}
+
 void analyze(void *argument)
 {
     auto &work = *static_cast<Observer *>(argument);
@@ -91,6 +107,7 @@ void analyze(void *argument)
     while (true) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         xSemaphoreTake(work.lock, portMAX_DELAY);
+        expire_reference(work, esp_timer_get_time());
         if (!work.pending) {
             xSemaphoreGive(work.lock);
             continue;
@@ -104,11 +121,14 @@ void analyze(void *argument)
             work.detector->invalidate();
             detector_revision = job.revision;
         }
-        const auto decoded = decode(work, job.length);
+        const int64_t decode_start = esp_timer_get_time();
+        const bool decoded = decode(work, job.length);
+        const int64_t decoded_at = esp_timer_get_time();
         const lina::BalloonFrame frame{work.decoded, decoded_size, stride, width, height};
         lina::BalloonObservation result{};
         bool reference_ready = false;
-        if (!decoded || esp_timer_get_time() - job.received_us > freshness_us) {
+        const bool analyzed = decoded && decoded_at - job.received_us <= freshness_us;
+        if (!analyzed) {
             work.detector->invalidate();
             result.state = lina::BalloonState::invalid_frame;
         } else if (job.reference) {
@@ -117,13 +137,20 @@ void analyze(void *argument)
             result = work.detector->observe(frame, job.sequence, job.received_us);
         }
 
+        const int64_t finished_at = esp_timer_get_time();
         xSemaphoreTake(work.lock, portMAX_DELAY);
+        expire_reference(work, esp_timer_get_time());
         if (work.revision == job.revision) {
             if (reference_ready) {
                 work.reference_needed = false;
             }
+            work.decode_errors += !decoded;
+            work.decode_us = decoded_at - decode_start;
+            work.detection_us = analyzed ? finished_at - decoded_at : -1;
+            work.processing_us = finished_at - job.received_us;
             work.result = result;
             work.last_us = job.received_us;
+            work.result_sequence = job.sequence;
             work.state = reference_ready ? "reference_ready" : state_name(result.state);
         }
         work.busy = false;
@@ -189,6 +216,10 @@ extern "C" esp_err_t balloon_observer_reference(int camera, uint64_t session, in
     ++work->revision;
     work->armed = true;
     work->reference_needed = true;
+    work->reference_deadline_us = esp_timer_get_time() + reference_timeout_us;
+    work->sequence = 0;
+    work->decode_us = work->detection_us = work->processing_us = -1;
+    work->decode_errors = work->busy_skips = 0;
     work->camera = camera;
     work->session = session;
     work->geometry = geometry;
@@ -216,11 +247,12 @@ extern "C" void balloon_observer_gap(int camera, uint64_t session, bool stream_e
     xSemaphoreGive(work->lock);
 }
 
-extern "C" void balloon_observer_frame(int camera, uint64_t session, const uint8_t *jpeg, size_t length, int64_t received_us)
+extern "C" void balloon_observer_frame(int camera, uint64_t session, uint64_t sequence, const uint8_t *jpeg, size_t length, int64_t received_us)
 {
     Observer *work = observer.load();
     if (!work || xSemaphoreTake(work->lock, 0) != pdTRUE) return;
-    if (!work->armed || work->camera != camera || work->session != session) {
+    expire_reference(*work, esp_timer_get_time());
+    if (!work->armed || work->camera != camera || work->session != session || sequence <= work->sequence) {
         xSemaphoreGive(work->lock);
         return;
     }
@@ -236,12 +268,14 @@ extern "C" void balloon_observer_frame(int camera, uint64_t session, const uint8
     }
     // No second capture queue. An occupied slot causes deliberate decimation.
     if (work->busy || work->pending) {
+        ++work->busy_skips;
         xSemaphoreGive(work->lock);
         return;
     }
 
     std::memcpy(work->jpeg, jpeg, length);
-    work->job = {work->revision, ++work->sequence, received_us, length,
+    work->sequence = sequence;
+    work->job = {work->revision, sequence, received_us, length,
                  work->reference_needed, work->geometry};
     work->pending = true;
     xSemaphoreGive(work->lock);
@@ -253,11 +287,19 @@ extern "C" balloon_observer_status_t balloon_observer_status(void)
     balloon_observer_status_t status{};
     status.state = "uncalibrated";
     status.camera = -1;
-    status.age_us = -1;
+    status.age_us = status.decode_us = status.detection_us = status.processing_us = -1;
     Observer *work = observer.load();
     if (!work) return status;
     xSemaphoreTake(work->lock, portMAX_DELAY);
+    expire_reference(*work, esp_timer_get_time());
     status.state = work->state;
+    status.session = work->session;
+    status.sequence = work->last_us < 0 ? 0 : work->result_sequence;
+    status.decode_us = work->decode_us;
+    status.detection_us = work->detection_us;
+    status.processing_us = work->processing_us;
+    status.decode_errors = work->decode_errors;
+    status.busy_skips = work->busy_skips;
     status.camera = work->camera;
     if (work->last_us >= 0) {
         status.age_us = esp_timer_get_time() - work->last_us;

@@ -19,6 +19,7 @@
 #include "usb/uvc_host.h"
 #include "app_uvc.h"
 #include "balloon_observer.h"
+#include "lina_mjpeg_frame.h"
 
 #define DEFAULT_FRAME_BUFFERS 2 // Number of frames from the camera when SPIRAM is unavailable
 #define JPG_MIN_SIZE 40000
@@ -56,6 +57,11 @@ static const char *uvc_format_to_str(int format)
 #define EVENT_IDLE       ((1 << 5))
 
 #define EVENT_ALL          (EVENT_DISCONNECT | EVENT_START | EVENT_STOP | EVENT_IDLE)
+typedef struct {
+    uvc_host_frame_t *frame;
+    lina_uvc_frame_metadata_t metadata;
+} queued_frame_t;
+
 typedef struct uvc_dev_s {
     uint8_t index;
     uint16_t dev_addr;
@@ -69,6 +75,8 @@ typedef struct uvc_dev_s {
     bool disconnected;
     bool idle_stopping;
     uint64_t capture_session;
+    lina_uvc_diagnostic_t diagnostic;
+    int64_t first_frame_us;
     unsigned clients;
     unsigned frame_users;
     int active_frame_index;                        // Only used for if_streaming is true
@@ -200,9 +208,9 @@ static esp_err_t uvc_cleanup_stream(uvc_dev_t *dev)
         }
     }
 
-    uvc_host_frame_t *frame = NULL;
-    while (xQueueReceive(dev->frame_queue, &frame, 0) == pdTRUE) {
-        esp_err_t err = uvc_host_frame_return(dev->stream, frame);
+    queued_frame_t queued;
+    while (xQueueReceive(dev->frame_queue, &queued, 0) == pdTRUE) {
+        esp_err_t err = uvc_host_frame_return(dev->stream, queued.frame);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "Cam[%d] frame_return failed: %s", dev->index, esp_err_to_name(err));
         }
@@ -273,7 +281,7 @@ static void uvc_task(void *arg)
 {
     uvc_dev_t *dev = (uvc_dev_t *)arg;
     dev->event_group = xEventGroupCreate();
-    dev->frame_queue = xQueueCreate(2, sizeof(uvc_host_frame_t *));
+    dev->frame_queue = xQueueCreate(2, sizeof(queued_frame_t));
     if (dev->event_group == NULL || dev->frame_queue == NULL) {
         ESP_LOGE(TAG, "Cannot allocate camera event group or frame queue");
         goto delete_device;
@@ -394,6 +402,11 @@ static void uvc_task(void *arg)
             dev->if_streaming = !dev->disconnected;
             if (dev->if_streaming) {
                 dev->capture_session = ++last_capture_session;
+                dev->diagnostic = (lina_uvc_diagnostic_t){
+                    .frame = {.session_id = dev->capture_session, .received_us = -1},
+                    .camera = dev->index,
+                    .state = "waiting",
+                };
             }
             xSemaphoreGive(devices_lock);
         }
@@ -495,6 +508,8 @@ void stream_callback(const uvc_host_stream_event_data_t *event, void *user_ctx)
     switch (event->type) {
     case UVC_HOST_TRANSFER_ERROR:
         xSemaphoreTake(devices_lock, portMAX_DELAY);
+        ++dev->diagnostic.usb_errors;
+        dev->diagnostic.state = "transfer_error";
         balloon_observer_gap(dev->index, dev->capture_session, false);
         xSemaphoreGive(devices_lock);
         ESP_LOGE(TAG, "Cam[%d] USB error", dev->index);
@@ -512,12 +527,16 @@ void stream_callback(const uvc_host_stream_event_data_t *event, void *user_ctx)
         break;
     case UVC_HOST_FRAME_BUFFER_OVERFLOW:
         xSemaphoreTake(devices_lock, portMAX_DELAY);
+        ++dev->diagnostic.buffer_losses;
+        dev->diagnostic.state = "buffer_loss";
         balloon_observer_gap(dev->index, dev->capture_session, false);
         xSemaphoreGive(devices_lock);
         ESP_LOGW(TAG, "Cam[%d] Frame buffer overflow", dev->index);
         break;
     case UVC_HOST_FRAME_BUFFER_UNDERFLOW:
         xSemaphoreTake(devices_lock, portMAX_DELAY);
+        ++dev->diagnostic.buffer_losses;
+        dev->diagnostic.state = "buffer_loss";
         balloon_observer_gap(dev->index, dev->capture_session, false);
         xSemaphoreGive(devices_lock);
         ESP_LOGD(TAG, "Cam[%d] Frame buffer underflow", dev->index);
@@ -566,12 +585,38 @@ bool frame_callback(const uvc_host_frame_t *frame, void *user_ctx)
         ESP_LOGI(TAG, "Unsupported format!");
         break;
     }
-    if (frame->vs_format.format == UVC_VS_FORMAT_MJPEG && frame->vs_format.h_res == 640 &&
-        frame->vs_format.v_res == 480) {
-        const size_t length = frame->data_len <= frame->data_buffer_len ? frame->data_len : 0;
-        balloon_observer_frame(dev->index, dev->capture_session, frame->data, length, now_us);
+    lina_uvc_diagnostic_t *diagnostic = &dev->diagnostic;
+    const bool mjpeg = frame->vs_format.format == UVC_VS_FORMAT_MJPEG;
+    const bool readable = frame->data && frame->data_len > 0 && frame->data_len <= frame->data_buffer_len;
+    const bool envelope_ok = mjpeg && lina_mjpeg_envelope_ok(frame->data, frame->data_len,
+        frame->data_buffer_len, frame->vs_format.h_res, frame->vs_format.v_res);
+    diagnostic->frame.received_us = now_us;
+    diagnostic->frame.jpeg_envelope_ok = envelope_ok;
+    if (++diagnostic->frame.sequence == 1) {
+        dev->first_frame_us = now_us;
+    } else if (now_us > dev->first_frame_us) {
+        diagnostic->fps_milli = (diagnostic->frame.sequence - 1) * UINT64_C(1000000000) /
+                                (now_us - dev->first_frame_us);
     }
-    const bool drop = xQueueSend(dev->frame_queue, &frame, 0) != pdPASS;
+    if (mjpeg && !envelope_ok) {
+        ++diagnostic->invalid_jpeg;
+    }
+    diagnostic->state = !mjpeg ? "unsupported_format" : envelope_ok ? "jpeg_envelope_ok" : "invalid_jpeg";
+    if (mjpeg && frame->vs_format.h_res == 640 && frame->vs_format.v_res == 480) {
+        if (envelope_ok) {
+            balloon_observer_frame(dev->index, dev->capture_session, diagnostic->frame.sequence,
+                                   frame->data, frame->data_len, now_us);
+        } else {
+            balloon_observer_gap(dev->index, dev->capture_session, false);
+        }
+    }
+    const queued_frame_t queued = {.frame = (uvc_host_frame_t *)frame, .metadata = diagnostic->frame};
+    const bool queue_full = readable && xQueueSend(dev->frame_queue, &queued, 0) != pdPASS;
+    if (queue_full) {
+        ++diagnostic->queue_drops;
+        diagnostic->state = "queue_full";
+    }
+    const bool drop = !readable || queue_full;
     xSemaphoreGive(devices_lock);
     // false transfers ownership to the HTTP consumer or the cleanup path.
     return drop;
@@ -749,7 +794,8 @@ void app_uvc_stream_release(app_uvc_stream_client_t *client, bool stop_when_idle
     xSemaphoreGive(devices_lock);
 }
 
-esp_err_t app_uvc_stream_next(app_uvc_stream_client_t *client, uvc_host_frame_t **frame)
+esp_err_t app_uvc_stream_next(app_uvc_stream_client_t *client, uvc_host_frame_t **frame,
+                              lina_uvc_frame_metadata_t *metadata)
 {
     *frame = NULL;
     xSemaphoreTake(devices_lock, portMAX_DELAY);
@@ -765,10 +811,12 @@ esp_err_t app_uvc_stream_next(app_uvc_stream_client_t *client, uvc_host_frame_t 
 
     ++client->frame_users;
     xSemaphoreGive(devices_lock);
-    const bool received = xQueueReceive(client->frame_queue, frame, pdMS_TO_TICKS(1000)) == pdTRUE;
+    queued_frame_t queued;
+    const bool received = xQueueReceive(client->frame_queue, &queued, pdMS_TO_TICKS(1000)) == pdTRUE;
     xSemaphoreTake(devices_lock, portMAX_DELAY);
     const bool disconnected = client->disconnected;
-    const bool available = client->if_streaming && !disconnected;
+    const bool available = received && client->if_streaming && !disconnected &&
+                           queued.metadata.session_id == client->capture_session;
     if (!received) {
         --client->frame_users;
     }
@@ -776,10 +824,11 @@ esp_err_t app_uvc_stream_next(app_uvc_stream_client_t *client, uvc_host_frame_t 
 
     if (received) {
         if (available) {
+            *frame = queued.frame;
+            *metadata = queued.metadata;
             return ESP_OK;
         }
-        (void)app_uvc_stream_return(client, *frame);
-        *frame = NULL;
+        (void)app_uvc_stream_return(client, queued.frame);
     }
     return disconnected ? ESP_ERR_NOT_FOUND : ESP_ERR_TIMEOUT;
 }
@@ -807,4 +856,28 @@ uint64_t app_uvc_vga_session(int index)
     }
     xSemaphoreGive(devices_lock);
     return session;
+}
+
+size_t app_uvc_diagnostics(lina_uvc_diagnostic_t out[LINA_DIAGNOSTIC_STREAMS])
+{
+    size_t count = 0;
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
+    const int64_t now = esp_timer_get_time();
+    uvc_dev_t *dev;
+    SLIST_FOREACH(dev, &p_uvc_dev_obj.uvc_devices_list, list_entry) {
+        if (!dev->if_streaming || dev->disconnected) {
+            continue;
+        }
+        lina_uvc_diagnostic_t *snapshot = &out[count++];
+        *snapshot = dev->diagnostic;
+        snapshot->age_us = snapshot->frame.received_us < 0 ? -1 : now - snapshot->frame.received_us;
+        if (snapshot->age_us >= 0 && !lina_frame_timestamp_fresh(snapshot->frame.received_us, now)) {
+            snapshot->state = "stale";
+        }
+        if (count == LINA_DIAGNOSTIC_STREAMS) {
+            break;
+        }
+    }
+    xSemaphoreGive(devices_lock);
+    return count;
 }

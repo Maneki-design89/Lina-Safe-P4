@@ -125,7 +125,7 @@ def main():
         if (PROJECT / "main" / "secrets.h").exists():
             raise RuntimeError("Cloud test build requires a checkout without main/secrets.h")
         if log_command([sys.executable, "tools/verify_baseline.py",
-                        "--camera-stream-stability", "--local-wifi-secrets"]):
+                        "--camera-stream-stability", "--local-wifi-secrets", "--integrated-frame-identity"]):
             raise RuntimeError("Source integrity check failed")
         sdkconfig = PROJECT / "sdkconfig"
         example = PROJECT / "sdkconfig.cloud-example"

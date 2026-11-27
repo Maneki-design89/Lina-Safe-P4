@@ -76,6 +76,7 @@ summary{cursor:pointer}.footer{margin-top:15px;color:#aab8cc;font-size:.87rem}
 <canvas id="obsCanvas" width="640" height="480" aria-label="Großes Kamerabild: Bereich aufziehen oder Ballonposition antippen"></canvas>
 <p class="small muted">Blau = Bildbereich, Rot = vom Algorithmus ignoriertes Bett, Violett = Ballonmarkierung, Türkis = ausgewählter sichtbarer Körperbereich; Grün nur bei validierter Körperkontur; Türkis zeigt ausschließlich zum Kantenkandidaten passende sichtbare Teilflächen. Randkontakt/Bett = keine Größenmessung, aber separater Anwesenheitsmarker. Keine Ventil- oder TARGET-Steuerung.</p>
 </section>
+<script src="/frame-stream.js"></script>
 <script>
 (() => {
 'use strict';
@@ -100,15 +101,16 @@ function clearTracking(){previous=null;history=[];prevCandidate=null;cachedMask=
 let anchor=null,reference=null, timer=null, previewTimer=null, pickMode=null, dragStart=null,dragEnd=null;
 let log=[],history=[],previous=null, startTime=0, prevCandidate=null, cachedMask=null, cachedQuality='uncertain';
 let neckHistory=[],neckLast=null,neckDir=null,edgePrev=null,edgeLast=null;
-let presenceRuns=0,presencePrev=null;
+let presenceRuns=0,presencePrev=null,lastAnalyzedFrame=null;
 const kernel=[];for(let dy=-2;dy<=2;dy++)for(let dx=-2;dx<=2;dx++)if(dx*dx+dy*dy<=5)kernel.push([dx,dy]);
 function notify(msg,q='uncertain'){status.textContent=msg;status.dataset.quality=q;}
 function controls(){start.disabled=!!timer||!anchor||(!bgRgb&&!reference);stop.disabled=!timer;cal.disabled=!!timer;csv.disabled=!log.length;}
-function sample(){if(preview.naturalWidth!==640||preview.naturalHeight!==480)throw Error('Livebild 640×480 erforderlich. Erst Vorschau starten.');tx.drawImage(preview,0,0,W,H);return tx.getImageData(0,0,W,H);}
+function sample(image=preview.linaFrame?.image||preview){if(image.naturalWidth!==640||image.naturalHeight!==480)throw Error('Livebild 640×480 erforderlich. Erst Vorschau starten.');tx.drawImage(image,0,0,W,H);return tx.getImageData(0,0,W,H);}
 function coords(e){const r=canvas.getBoundingClientRect();return {x:Math.max(0,Math.min(W-1,Math.floor((e.clientX-r.left)*W/r.width))),y:Math.max(0,Math.min(H-1,Math.floor((e.clientY-r.top)*H/r.height))) };}
 function draw(frame=null,mask=cachedMask,obj=prevCandidate,quality=cachedQuality){
- if(preview.naturalWidth!==640)return;
- gc.clearRect(0,0,640,480);gc.drawImage(preview,0,0,640,480);
+ const image=preview.linaFrame?.image||preview;
+ if(image.naturalWidth!==640)return;
+ gc.clearRect(0,0,640,480);gc.drawImage(image,0,0,640,480);
  if(mask){const over=mx.createImageData(W,H);for(let p=0;p<PIX;p++)if(mask[p]){const i=4*p;over.data[i]=35;over.data[i+1]=210;over.data[i+2]=220;over.data[i+3]=95;}mx.putImageData(over,0,0);gc.save();gc.imageSmoothingEnabled=false;gc.drawImage(maskCanvas,0,0,640,480);gc.restore();}
  if(bed){
    gc.save();gc.fillStyle='rgba(221,53,57,0.15)';gc.beginPath();gc.moveTo(0,Math.max(0,Math.min(480,bedY(0)*S)));gc.lineTo(640,Math.max(0,Math.min(480,bedY(159)*S)));gc.lineTo(640,480);gc.lineTo(0,480);gc.closePath();gc.fill();
@@ -353,8 +355,8 @@ function neckObserve(frame,body,t){
  positions,near_px:a.w*S,middle_px:b.w*S,far_px:c.w*S,upper_near_px:a.upper*S,upper_far_px:c.upper*S,growth_px_s:growth};
 }
 
-function scan(){
- const f=sample(),px=f.data;
+function scan(f=sample()){
+ const px=f.data;
  const edge=edgeCircleEvidence(f);edgeLast=edge;
  let variant='none',best=null,raw=null,contrastIssue='';
  const cm=colorMask(f);
@@ -469,11 +471,44 @@ function scan(){
  // Explicit QA bridge for reproducible Chromium tests; never actuates anything.
  window.LINA_OBSERVER_QA={state,quality,area:best?.area||0,variant,reason,partial,balloon_presence:presenceVerified,edge_nozzle_evidence:edgeStrong,geometry_state:geometryStatus,visible_mask_px2:entry.visible_mask_px2,center:edgeStrong?{x:edge.x,y:edge.y}:(best?{x:best.cx,y:best.cy}:null),edge:edge?{center_x_px:edge.x*S,center_y_px:edge.y*S,radius_candidate_px:edge.r*S,support:edge.edgeSupport,reference_delta:edge.refChange,partial:edge.partial,conflict}:null,neck:{state:neck.state,quality:neck.quality,near_px:neck.near_px,far_px:neck.far_px,upper_near_px:neck.upper_near_px,upper_far_px:neck.upper_far_px,reason:neck.reason,probes:neck.positions?.map(p=>({w:p.w,clip:p.clip,upper:p.upper,upperClipped:p.upperClipped,x:p.x,y:p.y}))}};
 }
+function invalidateObservation(message){
+ clearTracking();
+ cachedQuality='uncertain';
+ window.LINA_OBSERVER_QA={state:'FRAME_UNGUELTIG',quality:'uncertain',balloon_presence:false};
+ metrics.textContent='Keine gültige Messung.';
+ neckStatus.textContent='Halszone: keine gültige Messung.';
+ neckStatus.style.color='';neckMetrics.textContent='';
+ notify(message);
+ gc.clearRect(0,0,640,480);
+ draw();
+}
+function observe(){
+ const frame=preview.linaFrame;
+ const state=window.LinaFrameStream.frameStatus(frame?.metadata,lastAnalyzedFrame,performance.now());
+ if(state==='duplicate')return;
+ if(state==='reset'){
+  pause();lastAnalyzedFrame=null;reference=null;bgRgb=null;
+  invalidateObservation('Neue Kamerasitzung. Bitte neu kalibrieren.');controls();return;
+ }
+ if(state==='invalid'){
+  if(window.LINA_OBSERVER_QA?.state!=='FRAME_UNGUELTIG'){
+   invalidateObservation('Warte auf ein frisches Kamerabild mit gültiger Kennung.');
+  }
+  return;
+ }
+ lastAnalyzedFrame=frame.metadata;
+ scan(sample(frame.image));
+}
 function begin(){if(!anchor){notify('Bitte Anschluss (AUTO) oder Ballonkörper (Test) markieren.');return;}if(!reference&&!bgRgb){notify('Bitte einmal die Wand markieren oder den leeren Hintergrund speichern.');return;}
- if(preview.naturalWidth!==640){notify('Zuerst das Livebild starten.');return;}
+ if(!preview.linaFrame?.metadata){notify('Livebild mit gültiger Frame-Kennung erforderlich.');return;}
+ if(preview.linaFrame.image.naturalWidth!==640||preview.linaFrame.image.naturalHeight!==480){notify('Livebild 640×480 erforderlich.');return;}
  if(previewTimer){clearInterval(previewTimer);previewTimer=null;}
- startTime=performance.now();history=[];previous=null;cachedMask=null;prevCandidate=null;pickMode=null;
- try{scan();timer=setInterval(()=>{try{scan();}catch(e){pause();notify('Observer gestoppt: '+e.message);}},PERIOD);controls();}catch(e){notify('Start fehlgeschlagen: '+e.message);}
+ startTime=performance.now();clearTracking();lastAnalyzedFrame=null;pickMode=null;
+ try{
+  observe();
+  timer=setInterval(()=>{try{observe();}catch(e){pause();invalidateObservation('Observer gestoppt: '+e.message);}},PERIOD);
+  controls();
+ }catch(e){invalidateObservation('Start fehlgeschlagen: '+e.message);}
 }
 bedBtn.addEventListener('click',()=>enter('bed'));
 bgBtn.addEventListener('click',()=>enter('bg'));
@@ -483,7 +518,7 @@ bedReset.addEventListener('click',()=>{pause();bed=null;bedFirst=null;clearTrack
 roiBtn.addEventListener('click',()=>enter('roi'));anchorBtn.addEventListener('click',()=>enter('anchor'));
 reset.addEventListener('click',()=>{pause();roi={x0:5,y0:6,x1:155,y1:114};notify('Bereich zurückgesetzt. Ballon erneut markieren.');anchor=null;draw();controls();});
 cal.addEventListener('click',background);start.addEventListener('click',begin);
-stop.addEventListener('click',()=>{pause();notify('Erkennung gestoppt. CSV kann gespeichert werden.');});
+stop.addEventListener('click',()=>{pause();invalidateObservation('Erkennung gestoppt. CSV kann gespeichert werden.');});
 canvas.addEventListener('pointerdown',e=>{if(!pickMode)return;e.preventDefault();try{canvas.setPointerCapture(e.pointerId);}catch{};dragStart=coords(e);dragEnd=dragStart;draw();});
 canvas.addEventListener('pointermove',e=>{if(pickMode!=='roi'||!dragStart)return;e.preventDefault();dragEnd=coords(e);draw();});
 canvas.addEventListener('pointerup',e=>{if(!pickMode||!dragStart)return;e.preventDefault();const pos=coords(e);
@@ -515,7 +550,7 @@ canvas.addEventListener('pointercancel',()=>{dragStart=dragEnd=null;draw();});
 csv.addEventListener('click',()=>{if(!log.length)return; const cols=['time_s','state','quality','mode','area_px2','valid_area_px2','reason','center_x','center_y','growth_px2_s','bed_partial','bed_enabled','roi','frame_received_epoch_ms','neck_state','neck_quality','neck_reason','neck_near_px','neck_middle_px','neck_far_px','neck_upper_near_px','neck_growth_px_s','edge_candidate','edge_center_x_px','edge_center_y_px','edge_radius_candidate_px','edge_support','edge_ref_delta','edge_partial','edge_conflict','balloon_presence','edge_nozzle_evidence','geometry_state','visible_mask_px2'];
  const lines=[cols.join(';'),...log.map(o=>cols.map(k=>o[k]??'').join(';'))];const data=new Blob([lines.join('\n')+'\n'],{type:'text/csv;charset=utf-8'});
  const u=URL.createObjectURL(data),a=document.createElement('a');a.href=u;a.download='LINA_P4_Observer_V093_'+new Date().toISOString().replace(/[:.]/g,'-')+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);});
-byId('previewStop').addEventListener('click',()=>{pause();anchor=null;anchorRgb=null;bgRgb=null;reference=null;controls();notify('Livebild beendet. Neu kalibrieren.');});
+preview.addEventListener('linaframestop',()=>{pause();lastAnalyzedFrame=null;anchor=null;anchorRgb=null;bgRgb=null;reference=null;invalidateObservation('Livebild beendet. Neu kalibrieren.');controls();});
 previewTimer=setInterval(()=>{if(!timer)try{draw();}catch{}},220);
 window.addEventListener('pagehide',()=>{pause();if(previewTimer)clearInterval(previewTimer);});controls();
 })();
@@ -534,7 +569,7 @@ const link = byId('downloadLink'), info = byId('fileInfo');
 let cameras = [], previewActive = false, rec = null, recStartAt = 0;
 let canvas = null, ctx = null, frameStream = null, rafId = 0, lastPaint = 0, paints = 0;
 let chunks = [], url = null, selected = null, maxTimer = null, statsTimer = null;
-let generation = 0, currentObject = null, leaving = false;
+let generation = 0, currentObject = null, streamAbort = null, leaving = false;
 function setState(s, cls=''){state.textContent=s;state.className=cls;}
 function buttons(){startView.disabled=previewActive || !!rec;stopView.disabled=!previewActive || !!rec;
   startRec.disabled=!previewActive || !!rec;stopRec.disabled=!rec;cam.disabled=previewActive;res.disabled=previewActive;}
@@ -568,18 +603,55 @@ startView.addEventListener('click',async()=>{
     // Preserve exact key order expected by the existing P4 sscanf parser.
     await postJson('/api/active',{id:selected.id,resolution:{width:selected.width,height:selected.height,index:selected.index}});
     if(thisGeneration!==generation)return;
-    img.src='/api/stream/'+selected.id+'?t='+Date.now();
-    previewActive=true;setState('Livebild gestartet. Bewegungstest möglich.','good');buttons();
-  }catch(e){previewActive=false;setState('Livebild konnte nicht starten: '+safeError(e),'error');buttons();}
+    streamAbort=new AbortController();
+    previewActive=true;setState('Warte auf das erste Kamerabild …');buttons();
+    await consumePreview(selected.id,thisGeneration,streamAbort.signal);
+    if(thisGeneration===generation)stopPreview('Kamerastream beendet.','warn');
+  }catch(e){
+    if(thisGeneration!==generation)return;
+    if(previewActive)stopPreview('Kamerastream unterbrochen: '+safeError(e),'error');
+    else{setState('Livebild konnte nicht starten: '+safeError(e),'error');buttons();}
+  }
 });
-function stopPreview(){if(rec)stopRecording();++generation;
-  if(!previewActive)return;
-  previewActive=false;img.removeAttribute('src');img.src='';
-  if(selected){const id=selected.id;postJson('/api/deactivate',{id}).catch(()=>{});}
-  setState('Livebild beendet.','');buttons();
+async function consumePreview(cameraId,previewGeneration,signal){
+  const response=await fetch('/api/stream/'+cameraId,{cache:'no-store',signal});
+  for await(const {jpeg,metadata} of window.LinaFrameStream.readFrames(response)){
+    if(previewGeneration!==generation)return;
+    if(!metadata)img.linaFrame=null;
+    const object=URL.createObjectURL(new Blob([jpeg],{type:'image/jpeg'}));
+    const image=new Image();
+    try{
+      image.src=object;
+      await image.decode();
+    }catch{
+      URL.revokeObjectURL(object);
+      if(previewGeneration===generation)img.linaFrame=null;
+      continue;
+    }
+    if(previewGeneration!==generation){URL.revokeObjectURL(object);return;}
+    const previousObject=currentObject;
+    const firstImage=currentObject===null;
+    currentObject=object;
+    img.src=object;
+    img.linaFrame={image,metadata};
+    if(previousObject)URL.revokeObjectURL(previousObject);
+    if(firstImage)setState('Livebild gestartet. Bewegungstest möglich.','good');
+  }
 }
-stopView.addEventListener('click',stopPreview);
-img.addEventListener('error',()=>{if(previewActive){setState('Kamerastream unterbrochen. Prüfe Verbindung/USB.','error');if(rec)stopRecording();}});
+function stopPreview(message='Livebild beendet.',quality=''){
+  if(rec)stopRecording();
+  ++generation;
+  if(!previewActive)return;
+  previewActive=false;
+  streamAbort?.abort();streamAbort=null;
+  img.linaFrame=null;
+  img.removeAttribute('src');
+  if(currentObject){URL.revokeObjectURL(currentObject);currentObject=null;}
+  img.dispatchEvent(new Event('linaframestop'));
+  if(selected){const id=selected.id;postJson('/api/deactivate',{id}).catch(()=>{});}
+  setState(message,quality);buttons();
+}
+stopView.addEventListener('click',()=>stopPreview());
 function paint(now){if(!rec)return;
   rafId=requestAnimationFrame(paint);
   if(now-lastPaint<1000/30)return;

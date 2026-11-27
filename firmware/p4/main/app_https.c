@@ -353,31 +353,41 @@ static esp_err_t post_deactivate_handler(httpd_req_t *req)
 static const char *_STREAM_CONTENT_TYPE = "multipart/x-mixed-replace; boundary=" PART_BOUNDARY;
 static const char *_STREAM_BOUNDARY = "--" PART_BOUNDARY "\r\n";
 static const char *_STREAM_BOUNDARY_CONT = "\r\n--" PART_BOUNDARY "\r\n";
-static const char *_STREAM_PART = "Content-Type: image/jpeg\r\nContent-Length: %u\r\nX-Stream-Index: %d\r\n\r\n";
+static const char *_STREAM_PART =
+    "Content-Type: image/jpeg\r\nContent-Length: %zu\r\nX-Stream-Index: %d\r\n"
+    "X-Lina-Frame-Session: %" PRIu64 "\r\nX-Lina-Frame-Sequence: %" PRIu64 "\r\n"
+    "X-Lina-Frame-Received-Us: %" PRId64 "\r\nX-Lina-Frame-Age-Us: %" PRId64 "\r\n"
+    "X-Lina-Jpeg-Envelope: %s\r\n\r\n";
 
-static esp_err_t transfer_stream_frame(httpd_req_t *req, uvc_host_frame_t *frame, int stream_id, bool first_frame)
+static esp_err_t transfer_stream_frame(httpd_req_t *req, const uvc_host_frame_t *frame,
+                                       const lina_uvc_frame_metadata_t *metadata, int stream_id,
+                                       bool first_frame)
 {
-    esp_err_t res = ESP_OK;
-    char part_buf[128];
-    if (frame == NULL) {
-        ESP_LOGE(TAG, "Camera capture failed");
-        res = ESP_FAIL;
+    const int64_t now_us = esp_timer_get_time();
+    const bool identified = metadata->session_id != 0 && metadata->sequence != 0;
+    const int64_t received_us = identified ? metadata->received_us : -1;
+    const int64_t age_us = received_us >= 0 && now_us >= received_us ? now_us - received_us : -1;
+    const char *envelope = "unavailable";
+    if (identified) {
+        envelope = metadata->jpeg_envelope_ok ? "ok" : "invalid";
     }
 
+    char part_buf[384];
+    int hlen = snprintf(part_buf, sizeof(part_buf), _STREAM_PART, frame->data_len, stream_id,
+                        metadata->session_id, metadata->sequence, received_us, age_us, envelope);
+    if (hlen < 0 || (size_t)hlen >= sizeof(part_buf)) {
+        ESP_LOGE(TAG, "MJPEG part header format error");
+        return ESP_FAIL;
+    }
+
+    const char *boundary = first_frame ? _STREAM_BOUNDARY : _STREAM_BOUNDARY_CONT;
+    esp_err_t res = httpd_resp_send_chunk(req, boundary, strlen(boundary));
     if (res == ESP_OK) {
-        const char *boundary = first_frame ? _STREAM_BOUNDARY : _STREAM_BOUNDARY_CONT;
-        res = httpd_resp_send_chunk(req, boundary, strlen(boundary));
+        res = httpd_resp_send_chunk(req, part_buf, (size_t)hlen);
     }
-
-    if (res == ESP_OK) {
-        size_t hlen = snprintf(part_buf, sizeof(part_buf), _STREAM_PART, frame->data_len, stream_id);
-        res = httpd_resp_send_chunk(req, part_buf, hlen);
-    }
-
     if (res == ESP_OK) {
         res = httpd_resp_send_chunk(req, (const char *)frame->data, frame->data_len);
     }
-
     return res;
 }
 
@@ -400,7 +410,8 @@ static esp_err_t stream_worker(httpd_req_t *req, app_uvc_stream_client_t *client
 
     while (true) {
         uvc_host_frame_t *frame;
-        esp_err_t received = app_uvc_stream_next(client, &frame);
+        lina_uvc_frame_metadata_t metadata;
+        esp_err_t received = app_uvc_stream_next(client, &frame, &metadata);
         if (received == ESP_ERR_TIMEOUT) {
             if (++frame_null_cnt > 30) {
                 res = received;
@@ -418,7 +429,7 @@ static esp_err_t stream_worker(httpd_req_t *req, app_uvc_stream_client_t *client
         if (frame_cnt < 5) {
             ++frame_cnt;
         } else {
-            res = transfer_stream_frame(req, frame, stream_id, first_sent_frame);
+            res = transfer_stream_frame(req, frame, &metadata, stream_id, first_sent_frame);
             first_sent_frame = false;
         }
 
@@ -526,7 +537,7 @@ static esp_err_t lina_system_handler(httpd_req_t *req)
     long long up_ms = (long long)(esp_timer_get_time() / 1000);
     char response[320];
     int length = snprintf(response, sizeof(response),
-        "{\"fw\":\"LINA-P4-BASIS-0.2R1\",\"camera_count\":%d,"
+        "{\"fw\":\"LINA-P4-V01-INTEGRATION-RC1\",\"camera_count\":%d,"
         "\"heap_free\":%u,\"psram_free\":%u,\"uptime_ms\":%lld}",
         cam_count, heap_free, psram_free, up_ms);
     if (length < 0 || length >= (int)sizeof(response)) {
@@ -535,6 +546,33 @@ static esp_err_t lina_system_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, response, length);
+}
+
+static esp_err_t frame_status_handler(httpd_req_t *req)
+{
+    lina_uvc_diagnostic_t streams[LINA_DIAGNOSTIC_STREAMS];
+    const size_t count = app_uvc_diagnostics(streams);
+    char response[1024] = "{\"streams\":[";
+    size_t used = strlen(response);
+    for (size_t i = 0; i < count; ++i) {
+        const lina_uvc_diagnostic_t *d = &streams[i];
+        const int length = snprintf(response + used, sizeof(response) - used,
+            "%s{\"camera\":%d,\"session\":%" PRIu64 ",\"sequence\":%" PRIu64
+            ",\"received_us\":%" PRId64 ",\"age_us\":%" PRId64 ",\"status\":\"%s\""
+            ",\"fps_milli\":%" PRIu64 ",\"invalid_jpeg\":%u,\"queue_drops\":%u"
+            ",\"usb_errors\":%u,\"buffer_losses\":%u}",
+            i ? "," : "", d->camera, d->frame.session_id, d->frame.sequence,
+            d->frame.received_us, d->age_us, d->state, d->fps_milli, d->invalid_jpeg,
+            d->queue_drops, d->usb_errors, d->buffer_losses);
+        if (length < 0 || (size_t)length >= sizeof(response) - used - 2) {
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Frame status format error");
+        }
+        used += (size_t)length;
+    }
+    memcpy(response + used, "]}", 2);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, response, used + 2);
 }
 
 static bool read_balloon_parameter(const char *query, const char *key, int *number)
@@ -584,12 +622,16 @@ static esp_err_t post_balloon_reference(httpd_req_t *req)
 static esp_err_t get_balloon_status(httpd_req_t *req)
 {
     const balloon_observer_status_t status = balloon_observer_status();
-    char response[256];
+    char response[512];
     int length = snprintf(response, sizeof(response),
-                          "{\"state\":\"%s\",\"camera\":%d,\"age_us\":%" PRId64
-                          ",\"present\":%s,\"area\":%u,\"bbox\":[%d,%d,%d,%d]}",
-                          status.state, status.camera, status.age_us, status.present ? "true" : "false",
-                          status.area, status.x, status.y, status.width, status.height);
+        "{\"state\":\"%s\",\"camera\":%d,\"session\":%" PRIu64 ",\"sequence\":%" PRIu64
+        ",\"age_us\":%" PRId64 ",\"decode_us\":%" PRId64 ",\"detection_us\":%" PRId64
+        ",\"processing_us\":%" PRId64 ",\"decode_errors\":%u,\"busy_skips\":%u"
+        ",\"present\":%s,\"area\":%u,\"bbox\":[%d,%d,%d,%d]}",
+        status.state, status.camera, status.session, status.sequence, status.age_us,
+        status.decode_us, status.detection_us, status.processing_us, status.decode_errors,
+        status.busy_skips, status.present ? "true" : "false", status.area,
+        status.x, status.y, status.width, status.height);
     if (length < 0 || (size_t)length >= sizeof(response)) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Balloon status format error");
     }
@@ -605,7 +647,7 @@ static esp_err_t start_webserver(void)
     config.task_priority = 10;
     config.lru_purge_enable = true;
     config.max_open_sockets = 7;
-    config.max_uri_handlers = 9;
+    config.max_uri_handlers = 10;
     /* Use the URI wildcard matching function in order to
      * allow the same handler to respond to multiple different
      * target URIs which match the wildcard scheme */
@@ -638,6 +680,9 @@ static esp_err_t start_webserver(void)
         .user_ctx = NULL
     };
 
+    const httpd_uri_t frame_status_get = {
+        .uri = "/api/frame-status", .method = HTTP_GET, .handler = frame_status_handler,
+    };
     const httpd_uri_t reference_post = {
         .uri = "/api/balloon/reference", .method = HTTP_POST, .handler = post_balloon_reference,
     };
@@ -674,7 +719,8 @@ static esp_err_t start_webserver(void)
         httpd_register_uri_handler(s_server, &api_404_get);
         httpd_register_uri_handler(s_server, &stream_get);
         httpd_register_uri_handler(s_server, &system_get);
-        if (httpd_register_uri_handler(s_server, &reference_post) != ESP_OK ||
+        if (httpd_register_uri_handler(s_server, &frame_status_get) != ESP_OK ||
+            httpd_register_uri_handler(s_server, &reference_post) != ESP_OK ||
             httpd_register_uri_handler(s_server, &balloon_get) != ESP_OK) {
             ESP_LOGE(TAG, "Could not register balloon observation endpoints");
         }
