@@ -575,12 +575,15 @@ static esp_err_t frame_status_handler(httpd_req_t *req)
     return httpd_resp_send(req, response, used + 2);
 }
 
-static bool read_balloon_parameter(const char *query, const char *key, int *number)
+static bool read_balloon_parameter(const char *query, const char *key, int *number, bool optional)
 {
     char value[12];
-    if (httpd_query_key_value(query, key, value, sizeof(value)) != ESP_OK) {
-        return false;
+    const esp_err_t result = httpd_query_key_value(query, key, value, sizeof(value));
+    if (result == ESP_ERR_NOT_FOUND && optional) {
+        *number = 0;
+        return true;
     }
+    if (result != ESP_OK) return false;
     char *end;
     long parsed = strtol(value, &end, 10);
     if (end == value || *end != '\0' || parsed < 0 || parsed > UINT8_MAX) {
@@ -595,11 +598,11 @@ static esp_err_t post_balloon_reference(httpd_req_t *req)
     char query[112];
     int camera, x, y, bed_left, bed_right;
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
-        !read_balloon_parameter(query, "camera", &camera) ||
-        !read_balloon_parameter(query, "x", &x) ||
-        !read_balloon_parameter(query, "y", &y) ||
-        !read_balloon_parameter(query, "bed_left", &bed_left) ||
-        !read_balloon_parameter(query, "bed_right", &bed_right)) {
+        !read_balloon_parameter(query, "camera", &camera, false) ||
+        !read_balloon_parameter(query, "x", &x, false) ||
+        !read_balloon_parameter(query, "y", &y, false) ||
+        !read_balloon_parameter(query, "bed_left", &bed_left, true) ||
+        !read_balloon_parameter(query, "bed_right", &bed_right, true)) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid balloon reference parameters");
     }
     const uint64_t session = app_uvc_vga_session(camera);
@@ -627,11 +630,13 @@ static esp_err_t get_balloon_status(httpd_req_t *req)
         "{\"state\":\"%s\",\"camera\":%d,\"session\":%" PRIu64 ",\"sequence\":%" PRIu64
         ",\"age_us\":%" PRId64 ",\"decode_us\":%" PRId64 ",\"detection_us\":%" PRId64
         ",\"processing_us\":%" PRId64 ",\"decode_errors\":%u,\"busy_skips\":%u"
-        ",\"present\":%s,\"area\":%u,\"bbox\":[%d,%d,%d,%d]}",
+        ",\"present\":%s,\"area\":%u,\"bbox\":[%d,%d,%d,%d]"
+        ",\"anchored_present\":%s,\"nozzle_state\":\"%s\",\"nozzle_x\":%d,\"nozzle_y\":%d}",
         status.state, status.camera, status.session, status.sequence, status.age_us,
         status.decode_us, status.detection_us, status.processing_us, status.decode_errors,
         status.busy_skips, status.present ? "true" : "false", status.area,
-        status.x, status.y, status.width, status.height);
+        status.x, status.y, status.width, status.height,
+        status.anchored_present ? "true" : "false", status.nozzle_state, status.nozzle_x, status.nozzle_y);
     if (length < 0 || (size_t)length >= sizeof(response)) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Balloon status format error");
     }

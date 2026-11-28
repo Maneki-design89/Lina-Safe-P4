@@ -23,7 +23,7 @@ constexpr int64_t freshness_us = 500000;
 constexpr int64_t reference_timeout_us = 2000000;
 
 struct Job {
-    uint64_t revision;
+    uint64_t revision, session;
     uint64_t sequence;
     int64_t received_us;
     size_t length;
@@ -40,7 +40,7 @@ struct Observer {
     size_t decoded_capacity = 0;
     lina::BalloonPresence *detector = nullptr;
     bool armed = false;
-    bool reference_needed = true;
+    bool reference_needed = true, auto_resume = false;
     bool pending = false;
     bool busy = false;
     int camera = -1;
@@ -79,6 +79,7 @@ const char *state_name(lina::BalloonState state)
     switch (state) {
     case lina::BalloonState::uncalibrated: return "uncalibrated";
     case lina::BalloonState::invalid_frame: return "invalid_frame";
+    case lina::BalloonState::view_changed: return "view_changed";
     case lina::BalloonState::no_candidate: return "no_candidate";
     case lina::BalloonState::ambiguous: return "ambiguous";
     case lina::BalloonState::candidate: return "candidate";
@@ -103,7 +104,7 @@ void expire_reference(Observer &work, int64_t now_us)
 void analyze(void *argument)
 {
     auto &work = *static_cast<Observer *>(argument);
-    uint64_t detector_revision = 0;
+    uint64_t detector_revision = 0, detector_session = 0;
     while (true) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         xSemaphoreTake(work.lock, portMAX_DELAY);
@@ -117,10 +118,13 @@ void analyze(void *argument)
         work.busy = true;
         xSemaphoreGive(work.lock);
 
-        if (detector_revision != job.revision) {
+        if (detector_session != job.session) {
+            work.detector->reset_sequence();
+            detector_session = job.session;
+        } else if (detector_revision != job.revision) {
             work.detector->invalidate();
-            detector_revision = job.revision;
         }
+        detector_revision = job.revision;
         const int64_t decode_start = esp_timer_get_time();
         const bool decoded = decode(work, job.length);
         const int64_t decoded_at = esp_timer_get_time();
@@ -143,6 +147,7 @@ void analyze(void *argument)
         if (work.revision == job.revision) {
             if (reference_ready) {
                 work.reference_needed = false;
+                work.auto_resume = job.geometry.bed_left == 0 && job.geometry.bed_right == 0;
             }
             work.decode_errors += !decoded;
             work.decode_us = decoded_at - decode_start;
@@ -151,7 +156,8 @@ void analyze(void *argument)
             work.result = result;
             work.last_us = job.received_us;
             work.result_sequence = job.sequence;
-            work.state = reference_ready ? "reference_ready" : state_name(result.state);
+            work.state = reference_ready ? "reference_ready" :
+                         (job.reference && analyzed) ? "reference_unsuitable" : state_name(result.state);
         }
         work.busy = false;
         xSemaphoreGive(work.lock);
@@ -205,7 +211,10 @@ Observer *initialize()
 extern "C" esp_err_t balloon_observer_reference(int camera, uint64_t session, int x, int y, int bed_left, int bed_right)
 {
     const lina::BalloonCalibration geometry{x, y, bed_left, bed_right};
-    if (camera < 0 || session == 0 || !lina::BalloonPresence::calibration_valid(geometry)) {
+    const bool automatic = bed_left == 0 && bed_right == 0;
+    if (camera < 0 || session == 0 ||
+        (automatic ? !lina::BalloonPresence::nozzle_in_grid(x, y) :
+                     !lina::BalloonPresence::calibration_valid(geometry))) {
         return ESP_ERR_INVALID_ARG;
     }
     Observer *work = observer.load();
@@ -216,6 +225,7 @@ extern "C" esp_err_t balloon_observer_reference(int camera, uint64_t session, in
     ++work->revision;
     work->armed = true;
     work->reference_needed = true;
+    work->auto_resume = false;
     work->reference_deadline_us = esp_timer_get_time() + reference_timeout_us;
     work->sequence = 0;
     work->decode_us = work->detection_us = work->processing_us = -1;
@@ -252,6 +262,15 @@ extern "C" void balloon_observer_frame(int camera, uint64_t session, uint64_t se
     Observer *work = observer.load();
     if (!work || xSemaphoreTake(work->lock, 0) != pdTRUE) return;
     expire_reference(*work, esp_timer_get_time());
+    if (!work->armed && work->auto_resume && work->camera == camera && session > work->session) {
+        ++work->revision;
+        work->armed = true;
+        work->session = session;
+        work->sequence = 0;
+        work->last_us = -1;
+        work->result = {};
+        work->state = "waiting";
+    }
     if (!work->armed || work->camera != camera || work->session != session || sequence <= work->sequence) {
         xSemaphoreGive(work->lock);
         return;
@@ -275,17 +294,31 @@ extern "C" void balloon_observer_frame(int camera, uint64_t session, uint64_t se
 
     std::memcpy(work->jpeg, jpeg, length);
     work->sequence = sequence;
-    work->job = {work->revision, sequence, received_us, length,
+    work->job = {work->revision, session, sequence, received_us, length,
                  work->reference_needed, work->geometry};
     work->pending = true;
     xSemaphoreGive(work->lock);
     xTaskNotifyGive(work->task);
 }
 
+static const char *nozzle_state_name(lina::NozzleState state)
+{
+    switch (state) {
+    case lina::NozzleState::unavailable: return "unavailable";
+    case lina::NozzleState::missing: return "missing";
+    case lina::NozzleState::ambiguous: return "ambiguous";
+    case lina::NozzleState::searching: return "searching";
+    case lina::NozzleState::found: return "found";
+    }
+    return "unavailable";
+}
+
 extern "C" balloon_observer_status_t balloon_observer_status(void)
 {
     balloon_observer_status_t status{};
     status.state = "uncalibrated";
+    status.nozzle_state = "unavailable";
+    status.nozzle_x = status.nozzle_y = -1;
     status.camera = -1;
     status.age_us = status.decode_us = status.detection_us = status.processing_us = -1;
     Observer *work = observer.load();
@@ -312,6 +345,13 @@ extern "C" balloon_observer_status_t balloon_observer_status(void)
             status.height = work->result.height;
             status.area = work->result.area;
             status.present = work->result.state == lina::BalloonState::present;
+            status.anchored_present = status.present && work->result.near_detected_nozzle;
+            const auto &nozzle = work->result.nozzle;
+            status.nozzle_state = nozzle_state_name(nozzle.state);
+            if (nozzle.state == lina::NozzleState::found) {
+                status.nozzle_x = nozzle.x;
+                status.nozzle_y = nozzle.y;
+            }
         }
     }
     xSemaphoreGive(work->lock);

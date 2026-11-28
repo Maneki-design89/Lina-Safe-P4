@@ -42,9 +42,9 @@ Die Tests und der Replay lassen sich in `firmware/p4` ohne ESP-IDF ausführen.
 
 ```sh
 mod=components/lina_balloon_presence
-c++ -O2 -std=c++17 -Wall -Wextra -Werror -I "$mod/include" "$mod/balloon_presence.cpp" tests/test_balloon_presence.cpp -o /tmp/test_presence
+c++ -O2 -std=c++17 -Wall -Wextra -Werror -I "$mod/include" "$mod/balloon_presence.cpp" "$mod/nozzle_tracker.cpp" tests/test_balloon_presence.cpp -o /tmp/test_presence
 /tmp/test_presence
-c++ -O2 -std=c++17 -Wall -Wextra -Werror -I "$mod/include" "$mod/balloon_presence.cpp" tools/replay_balloon_presence.cpp -o /tmp/replay_presence
+c++ -O2 -std=c++17 -Wall -Wextra -Werror -I "$mod/include" "$mod/balloon_presence.cpp" "$mod/nozzle_tracker.cpp" tools/replay_balloon_presence.cpp -o /tmp/replay_presence
 clip=LINA_P4_2026-11-03_15-49-43_640x480.webm
 ffprobe -v error -select_streams v:0 -show_frames -show_entries frame=best_effort_timestamp_time -of csv=p=0 "$clip" > /tmp/presence.pts
 ffmpeg -v error -i "$clip" -map 0:v:0 -fps_mode passthrough -pix_fmt bgr24 -f rawvideo - | /tmp/replay_presence /tmp/presence.pts 42 58 72 58

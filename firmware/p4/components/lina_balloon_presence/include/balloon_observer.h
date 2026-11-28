@@ -18,7 +18,9 @@ typedef struct {
     unsigned decode_errors, busy_skips;
     int x, y, width, height;
     unsigned area;
-    bool present;
+    bool present, anchored_present;
+    const char *nozzle_state;
+    int nozzle_x, nozzle_y;
 } balloon_observer_status_t;
 
 /* Configure from the HTTP server task. The next valid frame becomes the reference. */
