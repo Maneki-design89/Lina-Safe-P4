@@ -20,6 +20,7 @@ typedef struct {
     unsigned decode_errors, busy_skips;
     int x, y, width, height;
     unsigned area;
+    unsigned fill_diameter_grid, fill_threshold_grid;
     bool present, anchored_present;
     const char *nozzle_state;
     bool reference_saved;

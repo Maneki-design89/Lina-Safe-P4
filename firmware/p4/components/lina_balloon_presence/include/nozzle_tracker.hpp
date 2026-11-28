@@ -14,6 +14,7 @@ enum class NozzleState { unavailable, missing, ambiguous, searching, found };
 struct NozzleObservation {
     NozzleState state = NozzleState::unavailable;
     int x = 0, y = 0;
+    int scale_percent = 100;
 };
 
 struct NozzleProbe {

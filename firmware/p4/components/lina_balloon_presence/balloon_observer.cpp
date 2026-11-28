@@ -363,6 +363,7 @@ extern "C" balloon_observer_status_t balloon_observer_status(void)
     status.state = "uncalibrated";
     status.nozzle_state = "unavailable";
     status.nozzle_x = status.nozzle_y = -1;
+    status.fill_threshold_grid = lina::minimum_fill_diameter_grid;
     status.camera = -1;
     status.age_us = status.decode_us = status.detection_us = status.processing_us = -1;
     Observer *work = observer.load();
@@ -390,7 +391,10 @@ extern "C" balloon_observer_status_t balloon_observer_status(void)
             status.height = work->result.height;
             status.area = work->result.area;
             status.present = work->result.state == lina::BalloonState::present;
+            status.fill_diameter_grid = work->result.fill_diameter_grid;
             const auto &nozzle = work->result.nozzle;
+            status.anchored_present = status.present && nozzle.state == lina::NozzleState::found &&
+                                      status.fill_diameter_grid >= status.fill_threshold_grid;
             status.nozzle_state = nozzle_state_name(nozzle.state);
             if (nozzle.state == lina::NozzleState::found) {
                 status.nozzle_x = nozzle.x;

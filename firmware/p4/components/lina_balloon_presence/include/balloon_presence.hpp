@@ -24,13 +24,18 @@ struct BalloonCalibration {
     int bed_right;
 };
 
-enum class BalloonState { uncalibrated, invalid_frame, nozzle_required, nozzle_only, no_candidate, ambiguous, candidate, present };
+enum class BalloonState {
+    uncalibrated, invalid_frame, nozzle_required, nozzle_only, no_candidate, ambiguous, candidate, present
+};
+
+inline constexpr unsigned minimum_fill_diameter_grid = 36;
 
 struct BalloonObservation {
     BalloonState state = BalloonState::uncalibrated;
     int x = 0, y = 0, width = 0, height = 0;
     unsigned area = 0; // observation-grid pixels, not a physical measurement
     NozzleObservation nozzle{};
+    unsigned fill_diameter_grid = 0;
 };
 
 class BalloonPresence {
@@ -63,6 +68,11 @@ private:
     uint64_t first_candidate_us_ = 0;
     unsigned consecutive_ = 0;
     BalloonObservation previous_{};
+    BalloonObservation previous_fill_{};
+    uint64_t last_fill_us_ = 0, seed_started_us_ = 0, threshold_since_us_ = 0;
+    unsigned seed_diameter_ = 0, seed_frames_ = 0, growth_peak_ = 0, growth_steps_ = 0, threshold_frames_ = 0;
+    int fill_scale_percent_ = 100;
+    bool fill_confirmed_ = false;
 
     std::array<Color, cells> reference_{};
     std::array<Color, cells> current_{};
@@ -76,6 +86,9 @@ private:
     void create_mask();
     NozzleObservation track_nozzle(uint64_t received_us);
     void reset_presence();
+    void reset_fill();
+    BalloonObservation find_fill_candidate(const NozzleObservation &nozzle) const;
+    BalloonObservation track_fill(const NozzleObservation &nozzle, uint64_t received_us);
     BalloonObservation find_candidate();
 };
 

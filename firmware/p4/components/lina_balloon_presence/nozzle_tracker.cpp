@@ -151,14 +151,14 @@ int NozzleTracker::score(const ObservationGrid &image, const Pattern &pattern, i
 NozzleObservation NozzleTracker::locate(const ObservationGrid &image, int hint_x, int hint_y, bool search_all) const
 {
     if (!signature_.count) return {};
-    struct Candidate { int x = 0, y = 0, value = 0; };
+    struct Candidate { int x = 0, y = 0, value = 0; unsigned variant = 0; };
     const auto distance = [](const Candidate &a, const Candidate &b) {
         return std::max(std::abs(a.x - b.x), std::abs(a.y - b.y));
     };
     Candidate best;
     const auto consider = [&](int x, int y, unsigned variant, Candidate &first) {
         const int value = score(image, patterns_[variant], x, y);
-        if (value > first.value) first = {x, y, value};
+        if (value > first.value) first = {x, y, value, variant};
     };
 
     const int x0 = search_all ? 0 : std::max(0, hint_x - 8);
@@ -200,7 +200,8 @@ NozzleObservation NozzleTracker::locate(const ObservationGrid &image, int hint_x
         }
         if (competitor.value >= best.value - 8) return {NozzleState::ambiguous};
     }
-    return {NozzleState::found, best.x, best.y};
+    constexpr int scale[] = {100, 75, 125};
+    return {NozzleState::found, best.x, best.y, scale[best.variant / 5]};
 }
 
 }

@@ -635,13 +635,13 @@ static esp_err_t get_balloon_status(httpd_req_t *req)
         ",\"processing_us\":%" PRId64 ",\"decode_errors\":%u,\"busy_skips\":%u"
         ",\"present\":%s,\"area\":%u,\"bbox\":[%d,%d,%d,%d]"
         ",\"anchored_present\":%s,\"nozzle_state\":\"%s\",\"nozzle_x\":%d,\"nozzle_y\":%d"
-        ",\"reference_saved\":%s}",
+        ",\"reference_saved\":%s,\"fill_diameter_grid\":%u,\"fill_threshold_grid\":%u}",
         status.state, status.camera, status.session, status.sequence, status.age_us,
         status.decode_us, status.detection_us, status.processing_us, status.decode_errors,
         status.busy_skips, status.present ? "true" : "false", status.area,
         status.x, status.y, status.width, status.height,
         status.anchored_present ? "true" : "false", status.nozzle_state, status.nozzle_x, status.nozzle_y,
-        status.reference_saved ? "true" : "false");
+        status.reference_saved ? "true" : "false", status.fill_diameter_grid, status.fill_threshold_grid);
     if (length < 0 || (size_t)length >= sizeof(response)) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Balloon status format error");
     }
