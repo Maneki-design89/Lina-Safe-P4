@@ -17,12 +17,14 @@ summary{cursor:pointer}.footer{margin-top:15px;color:#aab8cc;font-size:.87rem}
 </style></head><body><main>
 <nav><a href="/">Zur Kameraoberfläche</a> · <a href="/system.html">Systemstatus</a></nav>
 <h1>LINA P4 – Video aufnehmen</h1>
-<p class="muted">Aufzeichnung im Browser – der ESP32-P4 speichert keine Videodatei. Kamera-/WLAN-Firmware bleiben unverändert.</p>
+<p class="muted">Das Livebild dient zum Anlernen und zur Sichtkontrolle. Aufnahmen werden im Browser gespeichert.</p>
 <section>
 <div class="field"><label for="cam">Kamera</label><select id="cam" aria-label="Kamera auswählen"></select>
 <label for="res">Auflösung</label><select id="res" aria-label="Auflösung auswählen"></select></div>
 <div class="controls"><button id="previewStart" class="primary">Livebild starten</button><button id="previewStop" disabled>Livebild beenden</button></div>
 <div id="previewBox"><img id="preview" alt="LINA-Kamera-Livebild"/></div>
+<div class="controls"><button id="p4Teach" disabled>P4-Anschluss anlernen</button></div>
+<p id="p4TeachStatus" class="small" role="status" aria-live="polite"></p>
 <p class="small muted">Andere P4-Kameravorschauen vorher schließen. Die Auflösung wird beim Starten der Vorschau aktiviert; im laufenden Betrieb nicht umschalten.</p>
 </section>
 <section>
@@ -564,6 +566,8 @@ const byId = id => document.getElementById(id);
 const cam = byId('cam'), res = byId('res'), img = byId('preview');
 const startView = byId('previewStart'), stopView = byId('previewStop');
 const startRec = byId('recStart'), stopRec = byId('recStop');
+const p4Teach = byId('p4Teach'), p4TeachStatus = byId('p4TeachStatus');
+let pickingNozzle = false, savingNozzle = false;
 const state = byId('state'), stats = byId('stats'), area = byId('downloadArea');
 const link = byId('downloadLink'), info = byId('fileInfo');
 let cameras = [], previewActive = false, rec = null, recStartAt = 0;
@@ -572,7 +576,51 @@ let chunks = [], url = null, selected = null, maxTimer = null, statsTimer = null
 let generation = 0, currentObject = null, streamAbort = null, leaving = false;
 function setState(s, cls=''){state.textContent=s;state.className=cls;}
 function buttons(){startView.disabled=previewActive || !!rec;stopView.disabled=!previewActive || !!rec;
-  startRec.disabled=!previewActive || !!rec;stopRec.disabled=!rec;cam.disabled=previewActive;res.disabled=previewActive;}
+  startRec.disabled=!previewActive || !!rec;stopRec.disabled=!rec;cam.disabled=previewActive;res.disabled=previewActive;
+  if(!previewActive){pickingNozzle=false;img.style.cursor='';}
+  p4Teach.disabled=!previewActive || savingNozzle || selected?.width!==640 || selected?.height!==480;
+}
+p4Teach.addEventListener('click',()=>{
+  pickingNozzle=true;
+  img.style.cursor='crosshair';
+  p4TeachStatus.textContent='Im ungefüllten Aufbau den Anschluss im Livebild anklicken.';
+});
+img.addEventListener('click',async event=>{
+  if(!pickingNozzle || !previewActive || savingNozzle || !selected || !img.linaFrame ||
+     img.naturalWidth!==640 || img.naturalHeight!==480)return;
+  const box=img.getBoundingClientRect();
+  const scale=Math.min(box.width/640,box.height/480);
+  const x=Math.floor((event.clientX-box.left-(box.width-640*scale)/2)/(4*scale));
+  const y=Math.floor((event.clientY-box.top-(box.height-480*scale)/2)/(4*scale));
+  if(x<0 || x>=160 || y<0 || y>=120)return;
+  pickingNozzle=false;
+  savingNozzle=true;
+  img.style.cursor='';
+  buttons();
+  p4TeachStatus.textContent='P4 lernt die Referenz …';
+  try{
+    const query=new URLSearchParams({camera:selected.id,x,y});
+    const learned=await fetch('/api/balloon/reference?'+query,{method:'POST',cache:'no-store',signal:AbortSignal.timeout(4000)});
+    if(!learned.ok)throw Error('Anlernen fehlgeschlagen (HTTP '+learned.status+').');
+    for(let attempt=0;attempt<20;attempt++){
+      await new Promise(resolve=>setTimeout(resolve,200));
+      const result=await fetch('/api/balloon',{cache:'no-store',signal:AbortSignal.timeout(1500)});
+      if(!result.ok)throw Error('Statusabfrage fehlgeschlagen (HTTP '+result.status+').');
+      const status=await result.json();
+      if(status.reference_saved){
+        p4TeachStatus.textContent='Referenz gespeichert. Das Livebild kann geschlossen werden.';
+        return;
+      }
+      if(status.state==='reference_timeout')throw Error('Keine eindeutige Referenz. Bitte im ungefüllten Aufbau erneut markieren.');
+    }
+    throw Error('Speicherung noch nicht bestätigt.');
+  }catch(e){
+    p4TeachStatus.textContent=safeError(e);
+  }finally{
+    savingNozzle=false;
+    buttons();
+  }
+});
 function safeError(e){return (e && e.message)?e.message:String(e);}
 function cleanupDownload(){if(url){URL.revokeObjectURL(url);url=null;}area.hidden=true;link.removeAttribute('href');}
 function selectResolution(){const c=cameras.find(x=>String(x.id)===cam.value);res.replaceChildren();

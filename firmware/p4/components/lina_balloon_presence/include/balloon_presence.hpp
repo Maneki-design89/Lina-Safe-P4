@@ -40,6 +40,9 @@ public:
     static bool nozzle_in_grid(int x, int y);
     static bool calibration_valid(const BalloonCalibration &geometry);
     bool calibrate(const BalloonFrame &reference, const BalloonCalibration &geometry);
+    bool restore_reference(const ObservationGrid &image, const BalloonCalibration &geometry);
+    const ObservationGrid &reference_image() const { return reference_; }
+    BalloonCalibration learned_geometry() const { return learned_geometry_; }
     // Call on camera loss or failed decode.
     void invalidate();
     void reset_sequence();

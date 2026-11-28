@@ -130,6 +130,21 @@ bool BalloonPresence::calibrate(const BalloonFrame &reference, const BalloonCali
     return true;
 }
 
+bool BalloonPresence::restore_reference(const ObservationGrid &image, const BalloonCalibration &geometry)
+{
+    calibrated_ = false;
+    reset_sequence();
+    if (!calibration_valid(geometry) || !nozzle_tracker_.learn(image, geometry.nozzle_x, geometry.nozzle_y)) {
+        return false;
+    }
+    reference_ = image;
+    calibration_ = learned_geometry_ = geometry;
+    automatic_geometry_ = calibrated_ = true;
+    reference_dx_ = reference_dy_ = 0;
+    relocated_view_ = false;
+    return true;
+}
+
 void BalloonPresence::reset_presence()
 {
     previous_ = {};

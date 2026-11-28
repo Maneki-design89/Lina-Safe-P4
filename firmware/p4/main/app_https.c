@@ -106,6 +106,9 @@ static esp_err_t set_content_type_from_file(httpd_req_t *req, const char *filena
 static esp_err_t static_file_handler(httpd_req_t *req)
 {
     const char *uri = req->uri;
+    if (strstr(uri, LINA_PROFILE_PRIVATE_PREFIX)) {
+        return httpd_resp_send_404(req);
+    }
     char filepath[1024];
     char filepath_gz[1024];
     int ret;
@@ -631,12 +634,14 @@ static esp_err_t get_balloon_status(httpd_req_t *req)
         ",\"age_us\":%" PRId64 ",\"decode_us\":%" PRId64 ",\"detection_us\":%" PRId64
         ",\"processing_us\":%" PRId64 ",\"decode_errors\":%u,\"busy_skips\":%u"
         ",\"present\":%s,\"area\":%u,\"bbox\":[%d,%d,%d,%d]"
-        ",\"anchored_present\":%s,\"nozzle_state\":\"%s\",\"nozzle_x\":%d,\"nozzle_y\":%d}",
+        ",\"anchored_present\":%s,\"nozzle_state\":\"%s\",\"nozzle_x\":%d,\"nozzle_y\":%d"
+        ",\"reference_saved\":%s}",
         status.state, status.camera, status.session, status.sequence, status.age_us,
         status.decode_us, status.detection_us, status.processing_us, status.decode_errors,
         status.busy_skips, status.present ? "true" : "false", status.area,
         status.x, status.y, status.width, status.height,
-        status.anchored_present ? "true" : "false", status.nozzle_state, status.nozzle_x, status.nozzle_y);
+        status.anchored_present ? "true" : "false", status.nozzle_state, status.nozzle_x, status.nozzle_y,
+        status.reference_saved ? "true" : "false");
     if (length < 0 || (size_t)length >= sizeof(response)) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Balloon status format error");
     }
@@ -748,6 +753,14 @@ void app_https_init(void)
         .format_if_mount_failed = false
     };
 
-    ESP_ERROR_CHECK(esp_vfs_spiffs_register(&conf));
-    ESP_ERROR_CHECK(start_webserver());
+    const esp_err_t mounted = esp_vfs_spiffs_register(&conf);
+    if (mounted != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot mount optical reference and browser storage: %s", esp_err_to_name(mounted));
+        return;
+    }
+    balloon_observer_boot(app_uvc_set_autonomous);
+    const esp_err_t http = start_webserver();
+    if (http != ESP_OK) {
+        ESP_LOGW(TAG, "Browser interface unavailable: %s", esp_err_to_name(http));
+    }
 }

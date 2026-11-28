@@ -19,10 +19,22 @@ let stream = null;
 let first = true;
 let streamStarts = 0;
 let cameraStops = 0;
+let taught = null;
 const server = http.createServer((req, res) => {
   if (req.url === '/record.html' || req.url === '/frame-stream.js') {
     res.writeHead(200, {'Content-Type': req.url.endsWith('.js') ? 'text/javascript' : 'text/html'});
     res.end(fs.readFileSync(root + req.url));
+    return;
+  }
+  if (req.method === 'POST' && req.url.startsWith('/api/balloon/reference?')) {
+    taught = Object.fromEntries(new URL(req.url, 'http://localhost').searchParams);
+    res.writeHead(200, {'Content-Type': 'application/json'});
+    res.end(JSON.stringify({state: 'reference_pending'}));
+    return;
+  }
+  if (req.url === '/api/balloon') {
+    res.writeHead(200, {'Content-Type': 'application/json'});
+    res.end(JSON.stringify({state: 'reference_ready', reference_saved: taught !== null}));
     return;
   }
   if (req.url === '/api/cameras') {
@@ -80,6 +92,19 @@ async function main() {
     assert(stream);
     await send(background, 1);
     await page.waitForFunction(() => document.getElementById('preview').linaFrame?.metadata?.sequence === 1n);
+
+    await page.waitForFunction(() => document.getElementById('preview').naturalWidth === 640);
+    await page.locator('#p4Teach').click();
+    await page.locator('#preview').evaluate(img => {
+      const box = img.getBoundingClientRect();
+      const scale = Math.min(box.width / 640, box.height / 480);
+      img.dispatchEvent(new MouseEvent('click', {
+        clientX: box.left + (box.width - 640 * scale) / 2 + 170 * scale,
+        clientY: box.top + (box.height - 480 * scale) / 2 + 234 * scale,
+      }));
+    });
+    await page.getByText('Referenz gespeichert. Das Livebild kann geschlossen werden.').waitFor();
+    assert.deepEqual(taught, {camera: '0', x: '42', y: '58'});
 
     async function mark(select, points) {
       await page.locator(select).click();
@@ -151,7 +176,7 @@ async function main() {
     assert.equal(streamStarts, 2);
     assert.equal(cameraStops, 2);
     assert.deepEqual(errors, []);
-    console.log('PASS: Chromium preview, manual calibration, frame identity, duplicate rejection, timeout, invalid JPEG metadata, disconnect, fallback display, WebM recording, single stream.');
+    console.log('PASS: Chromium preview, P4 teaching, manual calibration, frame identity, duplicate rejection, timeout, invalid JPEG metadata, disconnect, fallback display, WebM recording, single stream.');
   } finally {
     await browser.close();
     server.closeAllConnections();

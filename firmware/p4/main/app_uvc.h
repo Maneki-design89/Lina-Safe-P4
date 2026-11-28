@@ -60,6 +60,7 @@ esp_err_t app_uvc_stream_next(app_uvc_stream_client_t *client, uvc_host_frame_t 
 esp_err_t app_uvc_stream_return(app_uvc_stream_client_t *client, uvc_host_frame_t *frame);
 
 uint64_t app_uvc_vga_session(int index);
+void app_uvc_set_autonomous(bool enabled);
 
 esp_err_t app_uvc_init(void);
 

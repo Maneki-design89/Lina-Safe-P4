@@ -1,5 +1,7 @@
 #include "balloon_observer.h"
 #include "balloon_presence.hpp"
+#include "balloon_profile.hpp"
+#include "esp_log.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -40,7 +42,7 @@ struct Observer {
     size_t decoded_capacity = 0;
     lina::BalloonPresence *detector = nullptr;
     bool armed = false;
-    bool reference_needed = true, auto_resume = false;
+    bool reference_needed = true, auto_resume = false, reference_saved = false;
     bool pending = false;
     bool busy = false;
     int camera = -1;
@@ -57,6 +59,8 @@ struct Observer {
 };
 
 std::atomic<Observer *> observer{nullptr};
+void (*set_autonomous_mode)(bool) = nullptr;
+constexpr const char *tag = "balloon";
 
 bool decode(Observer &work, size_t length)
 {
@@ -142,12 +146,14 @@ void analyze(void *argument)
         }
 
         const int64_t finished_at = esp_timer_get_time();
+        bool save_reference = false;
         xSemaphoreTake(work.lock, portMAX_DELAY);
         expire_reference(work, esp_timer_get_time());
         if (work.revision == job.revision) {
             if (reference_ready) {
                 work.reference_needed = false;
                 work.auto_resume = job.geometry.bed_left == 0 && job.geometry.bed_right == 0;
+                save_reference = work.auto_resume;
             }
             work.decode_errors += !decoded;
             work.decode_us = decoded_at - decode_start;
@@ -159,8 +165,20 @@ void analyze(void *argument)
             work.state = reference_ready ? "reference_ready" :
                          (job.reference && analyzed) ? "reference_unsuitable" : state_name(result.state);
         }
-        work.busy = false;
+        work.busy = save_reference;
         xSemaphoreGive(work.lock);
+
+        if (save_reference) {
+            const bool saved = lina::save_balloon_profile(work.detector->reference_image(),
+                                                          work.detector->learned_geometry());
+            xSemaphoreTake(work.lock, portMAX_DELAY);
+            const bool activate = work.auto_resume && !work.reference_needed;
+            if (activate) work.reference_saved = saved;
+            work.busy = false;
+            xSemaphoreGive(work.lock);
+            if (!saved) ESP_LOGW(tag, "Could not save optical reference");
+            if (activate && set_autonomous_mode) set_autonomous_mode(true);
+        }
     }
 }
 
@@ -208,6 +226,36 @@ Observer *initialize()
 }
 }
 
+extern "C" void balloon_observer_boot(void (*set_autonomous)(bool))
+{
+    set_autonomous_mode = set_autonomous;
+    auto *image = static_cast<lina::ObservationGrid *>(
+        heap_caps_malloc(sizeof(lina::ObservationGrid), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!image) {
+        ESP_LOGW(tag, "No memory to restore optical reference");
+        return;
+    }
+    new (image) lina::ObservationGrid;
+    lina::BalloonCalibration geometry{};
+    bool restored = false;
+    if (lina::load_balloon_profile(*image, geometry)) {
+        Observer *work = initialize();
+        if (work && work->detector->restore_reference(*image, geometry)) {
+            xSemaphoreTake(work->lock, portMAX_DELAY);
+            work->reference_needed = false;
+            work->auto_resume = work->reference_saved = true;
+            work->state = "waiting_camera";
+            xSemaphoreGive(work->lock);
+            restored = true;
+            ESP_LOGI(tag, "Restored optical reference");
+        } else {
+            ESP_LOGW(tag, "Could not restore optical reference");
+        }
+    }
+    heap_caps_free(image);
+    if (restored && set_autonomous_mode) set_autonomous_mode(true);
+}
+
 extern "C" esp_err_t balloon_observer_reference(int camera, uint64_t session, int x, int y, int bed_left, int bed_right)
 {
     const lina::BalloonCalibration geometry{x, y, bed_left, bed_right};
@@ -221,11 +269,13 @@ extern "C" esp_err_t balloon_observer_reference(int camera, uint64_t session, in
     if (!work) work = initialize();
     if (!work) return ESP_ERR_NO_MEM;
 
+    if (!automatic && set_autonomous_mode) set_autonomous_mode(false);
     xSemaphoreTake(work->lock, portMAX_DELAY);
     ++work->revision;
     work->armed = true;
     work->reference_needed = true;
     work->auto_resume = false;
+    work->reference_saved = false;
     work->reference_deadline_us = esp_timer_get_time() + reference_timeout_us;
     work->sequence = 0;
     work->decode_us = work->detection_us = work->processing_us = -1;
@@ -257,14 +307,16 @@ extern "C" void balloon_observer_gap(int camera, uint64_t session, bool stream_e
     xSemaphoreGive(work->lock);
 }
 
-extern "C" void balloon_observer_frame(int camera, uint64_t session, uint64_t sequence, const uint8_t *jpeg, size_t length, int64_t received_us)
+extern "C" void balloon_observer_frame(int camera, uint64_t session, uint64_t sequence, const uint8_t *jpeg, size_t length, int64_t received_us, bool autonomous)
 {
     Observer *work = observer.load();
     if (!work || xSemaphoreTake(work->lock, 0) != pdTRUE) return;
     expire_reference(*work, esp_timer_get_time());
-    if (!work->armed && work->auto_resume && work->camera == camera && session > work->session) {
+    if (autonomous && work->auto_resume && !work->reference_needed &&
+        (!work->armed || session != work->session)) {
         ++work->revision;
         work->armed = true;
+        work->camera = camera;
         work->session = session;
         work->sequence = 0;
         work->last_us = -1;
@@ -334,6 +386,7 @@ extern "C" balloon_observer_status_t balloon_observer_status(void)
     status.decode_errors = work->decode_errors;
     status.busy_skips = work->busy_skips;
     status.camera = work->camera;
+    status.reference_saved = work->reference_saved;
     if (work->last_us >= 0) {
         status.age_us = esp_timer_get_time() - work->last_us;
         if (status.age_us > freshness_us) {

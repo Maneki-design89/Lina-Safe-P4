@@ -55,8 +55,11 @@ static const char *uvc_format_to_str(int format)
 #define EVENT_START      ((1 << 3))
 #define EVENT_STOP       ((1 << 4))
 #define EVENT_IDLE       ((1 << 5))
+#define EVENT_AUTONOMOUS ((1 << 6))
 
-#define EVENT_ALL          (EVENT_DISCONNECT | EVENT_START | EVENT_STOP | EVENT_IDLE)
+#define HTTP_FRAME_QUEUE_DEPTH 2
+
+#define EVENT_ALL          (EVENT_DISCONNECT | EVENT_START | EVENT_STOP | EVENT_IDLE | EVENT_AUTONOMOUS)
 typedef struct {
     uvc_host_frame_t *frame;
     lina_uvc_frame_metadata_t metadata;
@@ -74,6 +77,7 @@ typedef struct uvc_dev_s {
     bool if_streaming;
     bool disconnected;
     bool idle_stopping;
+    bool autonomous;
     uint64_t capture_session;
     lina_uvc_diagnostic_t diagnostic;
     int64_t first_frame_us;
@@ -96,6 +100,7 @@ typedef struct {
 static uvc_dev_obj_t p_uvc_dev_obj = {0};
 static SemaphoreHandle_t devices_lock;
 static uint64_t last_capture_session;
+static bool autonomous_requested;
 
 /* Caller holds devices_lock. Retired devices keep their ID until their users leave. */
 static uvc_dev_t *find_device(int index)
@@ -107,6 +112,60 @@ static uvc_dev_t *find_device(int index)
         }
     }
     return NULL;
+}
+
+static int vga_mjpeg_index(const uvc_dev_t *dev)
+{
+    for (size_t i = 0; i < dev->frame_info_num; ++i) {
+        const uvc_host_frame_info_t *mode = &dev->frame_info[i];
+        if (mode->format == UVC_VS_FORMAT_MJPEG && mode->h_res == 640 && mode->v_res == 480) return (int)i;
+    }
+    return -1;
+}
+
+/* The existing runtime camera index can be reused by another USB device.
+ * Start only when there is one unambiguous VGA MJPEG source. */
+static void update_autonomous_locked(void)
+{
+    uvc_dev_t *selected = NULL;
+    int vga = -1;
+    uvc_dev_t *dev;
+    if (autonomous_requested) {
+        SLIST_FOREACH(dev, &p_uvc_dev_obj.uvc_devices_list, list_entry) {
+            if (dev->disconnected) continue;
+            const int index = vga_mjpeg_index(dev);
+            if (index < 0) continue;
+            if (selected != NULL) {
+                selected = NULL;
+                break;
+            }
+            selected = dev;
+            vga = index;
+        }
+    }
+
+    SLIST_FOREACH(dev, &p_uvc_dev_obj.uvc_devices_list, list_entry) {
+        const bool autonomous = dev == selected;
+        if (autonomous == dev->autonomous) continue;
+        dev->autonomous = autonomous;
+        if (autonomous) {
+            dev->require_frame_index = vga;
+            xEventGroupSetBits(dev->event_group, EVENT_AUTONOMOUS);
+        } else {
+            balloon_observer_gap(dev->index, dev->capture_session, true);
+            if (!dev->disconnected && dev->clients == 0) {
+                xEventGroupSetBits(dev->event_group, EVENT_IDLE);
+            }
+        }
+    }
+}
+
+void app_uvc_set_autonomous(bool enabled)
+{
+    xSemaphoreTake(devices_lock, portMAX_DELAY);
+    autonomous_requested = enabled;
+    update_autonomous_locked();
+    xSemaphoreGive(devices_lock);
 }
 
 static float camera_fps(const uvc_host_frame_info_t *mode)
@@ -281,7 +340,7 @@ static void uvc_task(void *arg)
 {
     uvc_dev_t *dev = (uvc_dev_t *)arg;
     dev->event_group = xEventGroupCreate();
-    dev->frame_queue = xQueueCreate(2, sizeof(queued_frame_t));
+    dev->frame_queue = xQueueCreate(HTTP_FRAME_QUEUE_DEPTH, sizeof(queued_frame_t));
     if (dev->event_group == NULL || dev->frame_queue == NULL) {
         ESP_LOGE(TAG, "Cannot allocate camera event group or frame queue");
         goto delete_device;
@@ -299,31 +358,38 @@ static void uvc_task(void *arg)
     dev->index = index;
     SLIST_INSERT_HEAD(&p_uvc_dev_obj.uvc_devices_list, dev, list_entry);
     p_uvc_dev_obj.uvc_dev_num++;
+    update_autonomous_locked();
     xSemaphoreGive(devices_lock);
 
     bool start_pending = false;
     while (true) {
-        TickType_t wait = !dev->if_streaming && dev->stream != NULL ? pdMS_TO_TICKS(1000) : portMAX_DELAY;
+        xSemaphoreTake(devices_lock, portMAX_DELAY);
+        const bool retry = !dev->if_streaming && (dev->stream != NULL || dev->autonomous);
+        xSemaphoreGive(devices_lock);
+        TickType_t wait = retry ? pdMS_TO_TICKS(1000) : portMAX_DELAY;
         EventBits_t uxBits = xEventGroupWaitBits(dev->event_group, EVENT_ALL, pdTRUE, pdFALSE, wait);
         if (uxBits & EVENT_DISCONNECT) {
             break;
         }
 
         xSemaphoreTake(devices_lock, portMAX_DELAY);
-        const bool idle = (uxBits & EVENT_IDLE) && dev->clients == 0;
+        const bool autonomous = dev->autonomous;
+        const bool stop = (uxBits & EVENT_STOP) && !autonomous;
+        const bool idle = (uxBits & EVENT_IDLE) && dev->clients == 0 && !autonomous;
+        const bool retry_start = uxBits == 0 && autonomous && !dev->if_streaming;
         if (idle && !(uxBits & EVENT_STOP) && dev->stream != NULL) {
             dev->idle_stopping = true;
         }
         const int frame_index = dev->require_frame_index;
         xSemaphoreGive(devices_lock);
 
-        if (uxBits & EVENT_STOP) {
+        if (stop || idle) {
             start_pending = false;
         }
-        if (uxBits & EVENT_START) {
+        if ((uxBits & EVENT_START) || ((uxBits & EVENT_AUTONOMOUS) && autonomous) || retry_start) {
             start_pending = true;
         }
-        if ((uxBits & EVENT_STOP) || idle || uxBits == 0) {
+        if (stop || idle || uxBits == 0) {
             esp_err_t err = uvc_cleanup_stream(dev);
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "Cam[%d] cleanup needs retry: %s", dev->index, esp_err_to_name(err));
@@ -421,7 +487,7 @@ static void uvc_task(void *arg)
     }
     while (true) {
         xSemaphoreTake(devices_lock, portMAX_DELAY);
-        if (dev->clients == 0) {
+        if (dev->clients == 0 && dev->frame_users == 0) {
             SLIST_REMOVE(&p_uvc_dev_obj.uvc_devices_list, dev, uvc_dev_s, list_entry);
             xSemaphoreGive(devices_lock);
             break;
@@ -521,6 +587,7 @@ void stream_callback(const uvc_host_stream_event_data_t *event, void *user_ctx)
             dev->disconnected = true;
             balloon_observer_gap(dev->index, dev->capture_session, true);
             --p_uvc_dev_obj.uvc_dev_num;
+            update_autonomous_locked();
             xEventGroupSetBits(dev->event_group, EVENT_DISCONNECT);
         }
         xSemaphoreGive(devices_lock);
@@ -605,18 +672,19 @@ bool frame_callback(const uvc_host_frame_t *frame, void *user_ctx)
     if (mjpeg && frame->vs_format.h_res == 640 && frame->vs_format.v_res == 480) {
         if (envelope_ok) {
             balloon_observer_frame(dev->index, dev->capture_session, diagnostic->frame.sequence,
-                                   frame->data, frame->data_len, now_us);
+                                   frame->data, frame->data_len, now_us, dev->autonomous);
         } else {
             balloon_observer_gap(dev->index, dev->capture_session, false);
         }
     }
     const queued_frame_t queued = {.frame = (uvc_host_frame_t *)frame, .metadata = diagnostic->frame};
-    const bool queue_full = readable && xQueueSend(dev->frame_queue, &queued, 0) != pdPASS;
+    const bool for_http = readable && dev->clients != 0;
+    const bool queue_full = for_http && xQueueSend(dev->frame_queue, &queued, 0) != pdPASS;
     if (queue_full) {
         ++diagnostic->queue_drops;
         diagnostic->state = "queue_full";
     }
-    const bool drop = !readable || queue_full;
+    const bool drop = !for_http || queue_full;
     xSemaphoreGive(devices_lock);
     // false transfers ownership to the HTTP consumer or the cleanup path.
     return drop;
@@ -705,10 +773,12 @@ esp_err_t app_uvc_control_dev_by_index(int index, bool if_open, int resolution_i
         result = ESP_ERR_NOT_FOUND;
     } else if (if_open && (resolution_index < 0 || (size_t)resolution_index >= dev->frame_info_num)) {
         result = ESP_ERR_INVALID_ARG;
+    } else if (if_open && dev->autonomous && resolution_index != dev->require_frame_index) {
+        result = ESP_ERR_INVALID_STATE;
     } else if (if_open) {
         dev->require_frame_index = resolution_index;
         xEventGroupSetBits(dev->event_group, EVENT_START);
-    } else if (dev->clients == 0) {
+    } else if (dev->clients == 0 && !dev->autonomous) {
         // A viewer closes its HTTP stream separately. Deactivation must not stop other viewers.
         dev->idle_stopping = false;
         xEventGroupSetBits(dev->event_group, EVENT_STOP);
@@ -787,11 +857,24 @@ app_uvc_stream_client_t *app_uvc_stream_acquire(int index)
 
 void app_uvc_stream_release(app_uvc_stream_client_t *client, bool stop_when_idle)
 {
+    queued_frame_t unused[HTTP_FRAME_QUEUE_DEPTH];
+    unsigned count = 0;
     xSemaphoreTake(devices_lock, portMAX_DELAY);
-    if (--client->clients == 0 && stop_when_idle && !client->disconnected) {
-        xEventGroupSetBits(client->event_group, EVENT_IDLE);
+    if (--client->clients == 0) {
+        // Release HTTP-owned buffers while retaining the capture for the P4.
+        while (client->autonomous && count < HTTP_FRAME_QUEUE_DEPTH &&
+               xQueueReceive(client->frame_queue, &unused[count], 0) == pdTRUE) {
+            ++count;
+        }
+        client->frame_users += count;
+        if (stop_when_idle && !client->disconnected && !client->autonomous) {
+            xEventGroupSetBits(client->event_group, EVENT_IDLE);
+        }
     }
     xSemaphoreGive(devices_lock);
+    for (unsigned i = 0; i < count; ++i) {
+        (void)app_uvc_stream_return(client, unused[i].frame);
+    }
 }
 
 esp_err_t app_uvc_stream_next(app_uvc_stream_client_t *client, uvc_host_frame_t **frame,
