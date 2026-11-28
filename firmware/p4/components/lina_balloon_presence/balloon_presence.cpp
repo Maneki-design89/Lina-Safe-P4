@@ -105,10 +105,10 @@ void BalloonPresence::reset_presence()
 void BalloonPresence::invalidate()
 {
     reset_presence();
-    reset_fill();
     previous_nozzle_ = {};
     next_global_search_us_ = 0;
     nozzle_frames_ = 0;
+    nozzle_scale_permille_ = 0;
 }
 
 void BalloonPresence::reset_sequence()
@@ -131,26 +131,31 @@ NozzleObservation BalloonPresence::track_nozzle(uint64_t received_us)
         // Rate-limit the wider search without delaying the local follow-up.
         next_global_search_us_ = received_us + 200000;
         result = nozzle_tracker_.locate(current_, x, y, true);
+        const auto hint = nozzle_tracker_.training_hint();
+        if (!had_position && result.state == NozzleState::missing && hint.state == NozzleState::searching) {
+            result = nozzle_tracker_.locate(current_, hint.x, hint.y, false, 18);
+        }
     }
     if (result.state != NozzleState::found) {
         nozzle_frames_ = 0;
+        nozzle_scale_permille_ = 0;
         return result;
     }
     if (!had_position || std::max(std::abs(result.x - x), std::abs(result.y - y)) > 4) {
         nozzle_frames_ = 0;
+        nozzle_scale_permille_ = 0;
     }
+    const int measured_scale = result.scale_percent * 10;
+    if (nozzle_scale_permille_ != 0) {
+        // Adjacent scale variants can alternate even while the camera is fixed.
+        nozzle_scale_permille_ = (7 * nozzle_scale_permille_ + measured_scale + 4) / 8;
+    } else {
+        nozzle_scale_permille_ = measured_scale;
+    }
+    result.scale_percent = (nozzle_scale_permille_ + 5) / 10;
     previous_nozzle_ = result;
     if (nozzle_frames_ < 2) ++nozzle_frames_;
     return nozzle_frames_ >= 2 ? result : NozzleObservation{NozzleState::searching};
-}
-
-void BalloonPresence::reset_fill()
-{
-    previous_fill_ = {};
-    last_fill_us_ = seed_started_us_ = threshold_since_us_ = 0;
-    seed_diameter_ = seed_frames_ = growth_peak_ = growth_steps_ = threshold_frames_ = 0;
-    fill_scale_percent_ = 100;
-    fill_confirmed_ = false;
 }
 
 BalloonObservation BalloonPresence::find_fill_candidate(const NozzleObservation &nozzle) const
@@ -167,11 +172,11 @@ BalloonObservation BalloonPresence::find_fill_candidate(const NozzleObservation 
         return difference;
     };
 
-    int best = 0, best_continuous = 0;
-    BalloonObservation compatible{BalloonState::nozzle_only};
+    int best = 0;
     BalloonObservation found{BalloonState::nozzle_only};
     found.nozzle = nozzle;
-    for (int radius = 7; radius <= 46; ++radius) {
+    const int minimum_radius = (minimum_fill_diameter_grid * nozzle.scale_percent + 199) / 200;
+    for (int radius = minimum_radius; radius <= 46; ++radius) {
         const int inside = radius - 3, outside = radius + 3;
         const int step = std::max(2, radius / 6);
         for (int x = nozzle.x + radius / 2; x <= nozzle.x + radius + radius / 4; x += step) {
@@ -180,7 +185,16 @@ BalloonObservation BalloonPresence::find_fill_candidate(const NozzleObservation 
                 const int dx = x - nozzle.x, dy = y - nozzle.y;
                 if (dx * dx + dy * dy < 3 * radius * radius / 8 ||
                     dx * dx + dy * dy > 7 * radius * radius / 4) continue;
-                const auto &middle = current_[y * width + x];
+                const int mid_step = radius / 3;
+                const int positions[] = {y * width + x, y * width + x - mid_step, y * width + x + mid_step,
+                                         (y - mid_step) * width + x, (y + mid_step) * width + x};
+                Color middle{};
+                for (int c = 0; c < 3; ++c) {
+                    std::array<uint8_t, 5> values{};
+                    for (unsigned i = 0; i < values.size(); ++i) values[i] = current_[positions[i]][c];
+                    std::sort(values.begin(), values.end());
+                    middle[c] = values[2];
+                }
                 std::array<unsigned, 4> support{};
                 int score = 0;
                 for (unsigned i = 0; i < std::size(circle); ++i) {
@@ -189,102 +203,22 @@ BalloonObservation BalloonPresence::find_fill_candidate(const NozzleObservation 
                     const auto &outer = current_[(y + v * outside / 100) * width + x + u * outside / 100];
                     const int edge = contrast(inner, outer);
                     const int roughness = contrast(inner, middle);
-                    if (edge >= 58 && roughness <= std::max(edge, 114)) {
+                    if (edge >= 58 && roughness <= 103) {
                         ++support[i / 4];
                         score += std::min(edge, 230) - roughness / 4;
                     }
                 }
                 const unsigned hits = support[0] + support[1] + support[2] + support[3];
-                if (hits < 11 || *std::min_element(support.begin(), support.end()) < 2) continue;
-                const BalloonObservation candidate{
-                    BalloonState::candidate, x - radius, y - radius, 2 * radius, 2 * radius,
-                    314U * static_cast<unsigned>(radius * radius) / 100U, nozzle,
-                    static_cast<unsigned>(200 * radius / nozzle.scale_percent)};
-                if (score > best) {
-                    best = score;
-                    found = candidate;
-                }
-                if (seed_frames_ >= 3 && score > best_continuous) {
-                    auto prior = previous_fill_;
-                    prior.x += nozzle.x - prior.nozzle.x;
-                    prior.y += nozzle.y - prior.nozzle.y;
-                    const int change = candidate.width - prior.width;
-                    if (std::abs(change) <= std::max(8, prior.width / 5) && overlaps(prior, candidate)) {
-                        best_continuous = score;
-                        compatible = candidate;
-                    }
-                }
+                const auto sectors = std::count_if(support.begin(), support.end(), [](unsigned n) { return n >= 2; });
+                if (hits < 10 || sectors < 3 || score <= best) continue;
+                best = score;
+                found = {BalloonState::candidate, x - radius, y - radius, 2 * radius, 2 * radius,
+                         314U * static_cast<unsigned>(radius * radius) / 100U, nozzle,
+                         static_cast<unsigned>(200 * radius / nozzle.scale_percent)};
             }
         }
     }
-    return best_continuous >= best * 3 / 4 && best_continuous != 0 ? compatible : found;
-}
-
-BalloonObservation BalloonPresence::track_fill(const NozzleObservation &nozzle, uint64_t received_us)
-{
-    constexpr unsigned seed_limit = minimum_fill_diameter_grid - 8;
-    // A short visual obstruction can preserve the track of a confirmed fill,
-    // but it never preserves the reported measurement.
-    const uint64_t maximum_outline_gap_us = fill_confirmed_ ? 1000000 : 400000;
-    if (last_fill_us_ && received_us - last_fill_us_ > maximum_outline_gap_us) reset_fill();
-
-    if (nozzle.state != NozzleState::found) {
-        threshold_frames_ = 0;
-        BalloonObservation result{BalloonState::nozzle_required};
-        result.nozzle = nozzle;
-        return result;
-    }
-
-    auto body = find_fill_candidate(nozzle);
-    if (body.state != BalloonState::candidate) {
-        threshold_frames_ = 0;
-        return body;
-    }
-
-    const unsigned diameter = body.width;
-    if (last_fill_us_) {
-        // Compare in connector-relative coordinates so modest motion of the
-        // assembly does not look like a different balloon entering the scene.
-        auto previous = previous_fill_;
-        previous.x += nozzle.x - previous.nozzle.x;
-        previous.y += nozzle.y - previous.nozzle.y;
-        const unsigned recent = previous.width;
-        if (!overlaps(previous, body) || diameter > recent + std::max(10U, recent / 3) ||
-            recent > diameter + std::max(12U, diameter / 2)) {
-            reset_fill();
-        }
-    }
-    if (body.fill_diameter_grid <= seed_limit) {
-        if (!seed_started_us_) {
-            seed_started_us_ = received_us;
-            seed_diameter_ = growth_peak_ = diameter;
-            fill_scale_percent_ = nozzle.scale_percent;
-        } else if (diameter < seed_diameter_) {
-            seed_diameter_ = diameter;
-        }
-        if (seed_frames_ < 3) ++seed_frames_;
-    }
-    if (seed_frames_ >= 3 && diameter >= growth_peak_ + 3 &&
-        received_us - seed_started_us_ >= minimum_confirmation_time_us) {
-        growth_peak_ = diameter;
-        ++growth_steps_;
-    }
-    previous_fill_ = body;
-    last_fill_us_ = received_us;
-    if (seed_started_us_) body.fill_diameter_grid = diameter * 100 / fill_scale_percent_;
-
-    if (body.fill_diameter_grid >= minimum_fill_diameter_grid && seed_frames_ >= 3 &&
-        diameter >= seed_diameter_ + 10 && growth_steps_ >= 2) {
-        if (threshold_frames_ == 0) threshold_since_us_ = received_us;
-        if (threshold_frames_ < 3) ++threshold_frames_;
-        if (threshold_frames_ >= 3 && received_us - threshold_since_us_ >= minimum_confirmation_time_us) {
-            body.state = BalloonState::present;
-            fill_confirmed_ = true;
-        }
-    } else {
-        threshold_frames_ = 0;
-    }
-    return body;
+    return found;
 }
 
 void BalloonPresence::create_mask()
@@ -414,15 +348,34 @@ BalloonObservation BalloonPresence::observe(const BalloonFrame &frame, uint64_t 
     last_received_us_ = received_us;
 
     sample(frame, current_);
-    if (nozzle_mode_) return track_fill(track_nozzle(received_us), received_us);
-
-    create_mask();
-    BalloonObservation current = find_candidate();
+    BalloonObservation current;
+    if (nozzle_mode_) {
+        const auto nozzle = track_nozzle(received_us);
+        if (nozzle.state != NozzleState::found) {
+            reset_presence();
+            return {BalloonState::nozzle_required, 0, 0, 0, 0, 0, nozzle};
+        }
+        current = find_fill_candidate(nozzle);
+        const int offset_y = current.y + current.height / 2 - nozzle.y;
+        if (current.fill_diameter_grid < minimum_fill_diameter_grid ||
+            std::abs(offset_y) > std::max(6, current.height / 8)) {
+            reset_presence();
+            return current;
+        }
+    } else {
+        create_mask();
+        current = find_candidate();
+    }
     if (current.state != BalloonState::candidate) {
         reset_presence();
         return current;
     }
-    if (consecutive_ == 0 || !overlaps(previous_, current)) {
+    auto previous = previous_;
+    if (nozzle_mode_ && previous.state == BalloonState::candidate) {
+        previous.x += current.nozzle.x - previous.nozzle.x;
+        previous.y += current.nozzle.y - previous.nozzle.y;
+    }
+    if (consecutive_ == 0 || !overlaps(previous, current)) {
         consecutive_ = 1;
         first_candidate_us_ = received_us;
     } else if (consecutive_ < 3) {

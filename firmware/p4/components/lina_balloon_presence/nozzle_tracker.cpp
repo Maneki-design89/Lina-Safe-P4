@@ -38,6 +38,8 @@ bool NozzleTracker::learn(const ObservationGrid &reference, int x, int y)
         return false;
     }
 
+    learned.position_hint = (y + 1) * 256 + x + 1;
+
     // Take contrasting pairs on the hardware side of the marked joint. Split
     // the training region so a single bright edge cannot furnish all probes.
     std::array<unsigned, 6> per_region{};
@@ -77,7 +79,12 @@ bool NozzleTracker::learn(const ObservationGrid &reference, int x, int y)
 
 bool NozzleTracker::signature_valid(const NozzleSignature &signature)
 {
-    if (signature.reserved || signature.count < 12 || signature.count > signature.probes.size()) return false;
+    if (signature.count < 12 || signature.count > signature.probes.size()) return false;
+    const int x = (signature.position_hint & 255) - 1;
+    const int y = (signature.position_hint >> 8) - 1;
+    if (signature.position_hint && (x < 0 || x >= observation_width || y < 0 || y >= observation_height)) {
+        return false;
+    }
     std::array<unsigned, 6> support{};
     for (unsigned i = 0; i < signature.count; ++i) {
         const auto &p = signature.probes[i];
@@ -148,7 +155,15 @@ int NozzleTracker::score(const ObservationGrid &image, const Pattern &pattern, i
     return best;
 }
 
-NozzleObservation NozzleTracker::locate(const ObservationGrid &image, int hint_x, int hint_y, bool search_all) const
+NozzleObservation NozzleTracker::training_hint() const
+{
+    if (!signature_.position_hint) return {};
+    return {NozzleState::searching, (signature_.position_hint & 255) - 1,
+            (signature_.position_hint >> 8) - 1};
+}
+
+NozzleObservation NozzleTracker::locate(const ObservationGrid &image, int hint_x, int hint_y, bool search_all,
+                                        int local_radius) const
 {
     if (!signature_.count) return {};
     struct Candidate { int x = 0, y = 0, value = 0; unsigned variant = 0; };
@@ -161,10 +176,10 @@ NozzleObservation NozzleTracker::locate(const ObservationGrid &image, int hint_x
         if (value > first.value) first = {x, y, value, variant};
     };
 
-    const int x0 = search_all ? 0 : std::max(0, hint_x - 8);
-    const int x1 = search_all ? observation_width - 1 : std::min(observation_width - 1, hint_x + 8);
-    const int y0 = search_all ? 0 : std::max(0, hint_y - 8);
-    const int y1 = search_all ? observation_height - 1 : std::min(observation_height - 1, hint_y + 8);
+    const int x0 = search_all ? 0 : std::max(0, hint_x - local_radius);
+    const int x1 = search_all ? observation_width - 1 : std::min(observation_width - 1, hint_x + local_radius);
+    const int y0 = search_all ? 0 : std::max(0, hint_y - local_radius);
+    const int y1 = search_all ? observation_height - 1 : std::min(observation_height - 1, hint_y + local_radius);
     // Test the last position first so a score tie cannot make a stationary
     // connector drift. Use a coarse search, then refine around its best match.
     if (hint_x >= 0 && hint_x < observation_width && hint_y >= 0 && hint_y < observation_height) {
@@ -188,8 +203,8 @@ NozzleObservation NozzleTracker::locate(const ObservationGrid &image, int hint_x
     }
     if (best.value < (search_all ? 78 : 60)) return {NozzleState::missing};
 
-    // A far, similarly plausible candidate makes the global match unusable.
-    if (search_all) {
+    // A far, similarly plausible candidate makes a wider search unusable.
+    if (search_all || local_radius > 8) {
         Candidate competitor;
         for (int y = y0; y <= y1; y += step) {
             for (int x = x0; x <= x1; x += step) {

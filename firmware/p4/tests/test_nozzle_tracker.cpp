@@ -42,7 +42,16 @@ int main()
     const auto learned = tracker.signature();
     lina::NozzleTracker restored;
     assert(restored.restore(learned));
+    const auto hint = restored.training_hint();
+    assert(hint.state == NozzleState::searching && hint.x == x && hint.y == y);
+    auto older = learned;
+    older.position_hint = 0;
+    assert(restored.restore(older));
+    assert(restored.training_hint().state == NozzleState::unavailable);
     auto invalid = learned;
+    invalid.position_hint = 0xffff;
+    assert(!restored.restore(invalid));
+    invalid = learned;
     invalid.probes[0].section = 7;
     assert(!restored.restore(invalid));
     assert(restored.restore(learned));

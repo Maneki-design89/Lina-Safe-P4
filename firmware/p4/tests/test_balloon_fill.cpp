@@ -22,13 +22,13 @@ static void paint(std::vector<uint8_t> &pixels, int x, int y, uint8_t value)
     }
 }
 
-static void circle(std::vector<uint8_t> &pixels, int radius)
+static void circle(std::vector<uint8_t> &pixels, int radius, int offset_y = 0)
 {
     const int center_x = nozzle_x + radius + 1;
     for (int dy = -radius; dy <= radius; ++dy) {
         for (int dx = -radius; dx <= radius; ++dx) {
             if (dx * dx + dy * dy <= radius * radius) {
-                paint(pixels, center_x + dx, nozzle_y + dy, 197);
+                paint(pixels, center_x + dx, nozzle_y + offset_y + dy, 197);
             }
         }
     }
@@ -51,54 +51,56 @@ int main()
     assert(active.calibrate(view(reference), {nozzle_x, nozzle_y, 0, 0}));
     const auto signature = active.nozzle_signature();
     unsigned sequence = 0;
-    bool confirmed = false;
-    for (int radius = 8; radius <= 24; radius += 2) {
-        auto frame = reference;
-        circle(frame, radius);
-        for (int repeat = 0; repeat < 5; ++repeat) {
-            ++sequence;
-            const auto observation = active.observe(view(frame), sequence, sequence * 70000);
-            if (observation.fill_diameter_grid < lina::minimum_fill_diameter_grid) {
-                assert(observation.state != BalloonState::present);
-            }
-            if (observation.state == BalloonState::present) confirmed = true;
+    const auto observe = [&](lina::BalloonPresence &detector, const std::vector<uint8_t> &image) {
+        ++sequence;
+        return detector.observe(view(image), sequence, sequence * 70000);
+    };
+    auto small = reference;
+    circle(small, 8);
+    for (int i = 0; i < 8; ++i) assert(observe(active, small).state != BalloonState::present);
+
+    auto filled = reference;
+    circle(filled, 24);
+    lina::BalloonPresence restarted;
+    assert(restarted.restore_nozzle(signature));
+    assert(observe(restarted, filled).state != BalloonState::present);
+    assert(observe(restarted, filled).state != BalloonState::present);
+    for (int i = 0; i < 6; ++i) observe(restarted, filled);
+    const auto stable = observe(restarted, filled);
+    assert(stable.state == BalloonState::present);
+    assert(stable.fill_diameter_grid >= lina::minimum_fill_diameter_grid);
+
+    // Cover one quadrant of an already filled balloon. Keep the nozzle visible.
+    auto partly_obscured = filled;
+    for (int y = nozzle_y + 4; y <= nozzle_y + 30; ++y) {
+        for (int x = nozzle_x + 29; x <= nozzle_x + 55; ++x) {
+            paint(partly_obscured, x, y, 54);
         }
     }
-    assert(confirmed);
-    std::vector<uint8_t> obscured(stride * height, 34);
-    circle(obscured, 24);
-    ++sequence;
-    assert(active.observe(view(obscured), sequence, sequence * 70000).state != BalloonState::present);
-    auto stale = view(obscured);
-    stale.size = 12;
-    ++sequence;
-    assert(active.observe(stale, sequence, sequence * 70000).state == BalloonState::invalid_frame);
-    auto already_filled = reference;
-    circle(already_filled, 24);
-    for (int i = 0; i < 8; ++i) {
-        ++sequence;
-        assert(active.observe(view(already_filled), sequence, sequence * 70000).state != BalloonState::present);
+    // The balloon-side portion of the connector is hidden as well.
+    for (int y = nozzle_y - 9; y <= nozzle_y + 9; ++y) {
+        for (int x = nozzle_x - 8; x <= nozzle_x; ++x) {
+            paint(partly_obscured, x, y, 54);
+        }
     }
+    lina::BalloonPresence partial;
+    assert(partial.restore_nozzle(signature));
+    for (int i = 0; i < 8; ++i) observe(partial, partly_obscured);
+    assert(observe(partial, partly_obscured).state == BalloonState::present);
 
-    lina::BalloonPresence interrupted;
-    assert(interrupted.restore_nozzle(signature));
-    sequence = 0;
-    auto small = reference;
-    auto large = reference;
-    circle(small, 8);
-    circle(large, 25);
-    for (int i = 0; i < 8; ++i) {
-        ++sequence;
-        assert(interrupted.observe(view(small), sequence, sequence * 70000).state != BalloonState::present);
-    }
-    for (int i = 0; i < 10; ++i) {
-        ++sequence;
-        assert(interrupted.observe(view(large), sequence, sequence * 70000).state != BalloonState::present);
-    }
+    std::vector<uint8_t> hidden_nozzle(stride * height, 34);
+    circle(hidden_nozzle, 24);
+    assert(observe(restarted, hidden_nozzle).state != BalloonState::present);
+    for (int i = 0; i < 8; ++i) observe(restarted, filled);
+    assert(observe(restarted, filled).state == BalloonState::present);
+
+    auto offset = reference;
+    circle(offset, 24, -18);
+    for (int i = 0; i < 8; ++i) assert(observe(restarted, offset).state != BalloonState::present);
 
     ++sequence;
-    auto invalid = view(large);
+    auto invalid = view(filled);
     invalid.size = 12;
-    assert(interrupted.observe(invalid, sequence, sequence * 70000).state == BalloonState::invalid_frame);
-    std::puts("PASS: optical threshold, gradual growth, connector occlusion, sudden large body, and invalid frame");
+    assert(restarted.observe(invalid, sequence, sequence * 70000).state == BalloonState::invalid_frame);
+    std::puts("PASS: existing large balloon, partial cover, threshold, off-axis body and lost nozzle");
 }

@@ -63,16 +63,12 @@ private:
     NozzleObservation previous_nozzle_{};
     uint64_t next_global_search_us_ = 0;
     unsigned nozzle_frames_ = 0;
+    int nozzle_scale_permille_ = 0;
     uint64_t last_sequence_ = 0;
     uint64_t last_received_us_ = 0;
     uint64_t first_candidate_us_ = 0;
     unsigned consecutive_ = 0;
     BalloonObservation previous_{};
-    BalloonObservation previous_fill_{};
-    uint64_t last_fill_us_ = 0, seed_started_us_ = 0, threshold_since_us_ = 0;
-    unsigned seed_diameter_ = 0, seed_frames_ = 0, growth_peak_ = 0, growth_steps_ = 0, threshold_frames_ = 0;
-    int fill_scale_percent_ = 100;
-    bool fill_confirmed_ = false;
 
     std::array<Color, cells> reference_{};
     std::array<Color, cells> current_{};
@@ -86,9 +82,7 @@ private:
     void create_mask();
     NozzleObservation track_nozzle(uint64_t received_us);
     void reset_presence();
-    void reset_fill();
     BalloonObservation find_fill_candidate(const NozzleObservation &nozzle) const;
-    BalloonObservation track_fill(const NozzleObservation &nozzle, uint64_t received_us);
     BalloonObservation find_candidate();
 };
 

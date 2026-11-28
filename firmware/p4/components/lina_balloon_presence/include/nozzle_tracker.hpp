@@ -23,7 +23,7 @@ struct NozzleProbe {
 
 struct NozzleSignature {
     uint16_t count = 0;
-    uint16_t reserved = 0;
+    uint16_t position_hint = 0;
     std::array<NozzleProbe, 36> probes{};
 };
 
@@ -33,7 +33,9 @@ public:
     static bool signature_valid(const NozzleSignature &signature);
     bool restore(const NozzleSignature &signature);
     const NozzleSignature &signature() const { return signature_; }
-    NozzleObservation locate(const ObservationGrid &image, int hint_x, int hint_y, bool search_all) const;
+    NozzleObservation training_hint() const;
+    NozzleObservation locate(const ObservationGrid &image, int hint_x, int hint_y, bool search_all,
+                             int local_radius = 8) const;
 
 private:
     struct Pattern {
