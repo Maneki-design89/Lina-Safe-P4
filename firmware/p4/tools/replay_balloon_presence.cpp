@@ -26,7 +26,7 @@ int main(int argc, char **argv)
     unsigned next_sample = 0;
     double seconds;
     std::cout << "time_ms,mode,present,area";
-    if (nozzle_columns) std::cout << ",nozzle_found,nozzle_x,nozzle_y,view_changed,anchored_present";
+    if (nozzle_columns) std::cout << ",nozzle_found,nozzle_x,nozzle_y,nozzle_required";
     std::cout << '\n';
     const auto output = [&](uint64_t time_us, const char *mode, const lina::BalloonObservation &result) {
         std::cout << time_us / 1000 << ',' << mode << ',' << (result.state == lina::BalloonState::present)
@@ -35,8 +35,7 @@ int main(int argc, char **argv)
             const bool found = result.nozzle.state == lina::NozzleState::found;
             std::cout << ',' << found << ',' << (found ? result.nozzle.x : -1)
                       << ',' << (found ? result.nozzle.y : -1)
-                      << ',' << (result.state == lina::BalloonState::view_changed)
-                      << ',' << (result.state == lina::BalloonState::present && result.near_detected_nozzle);
+                      << ',' << (result.state == lina::BalloonState::nozzle_required);
         }
         std::cout << '\n';
     };

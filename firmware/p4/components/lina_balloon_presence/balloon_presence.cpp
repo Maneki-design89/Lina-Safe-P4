@@ -52,12 +52,13 @@ int BalloonPresence::bed_at(int x) const
 
 bool BalloonPresence::nozzle_in_grid(int x, int y)
 {
-    return x >= 0 && x < width && y >= 35 && y < height;
+    return x >= 15 && x < width - 2 && y >= 10 && y < height - 10;
 }
 
 bool BalloonPresence::calibration_valid(const BalloonCalibration &geometry)
 {
-    if (!nozzle_in_grid(geometry.nozzle_x, geometry.nozzle_y) ||
+    if (geometry.nozzle_x < 0 || geometry.nozzle_x >= width ||
+        geometry.nozzle_y < 35 || geometry.nozzle_y >= height ||
         geometry.bed_left <= 30 || geometry.bed_left > height ||
         geometry.bed_right <= 30 || geometry.bed_right > height) {
         return false;
@@ -67,82 +68,32 @@ bool BalloonPresence::calibration_valid(const BalloonCalibration &geometry)
     return geometry.nozzle_y < bed;
 }
 
-bool BalloonPresence::calibrate(const BalloonFrame &reference, const BalloonCalibration &geometry)
+bool BalloonPresence::calibrate(const BalloonFrame &frame, const BalloonCalibration &geometry)
 {
     calibrated_ = false;
     reset_sequence();
-    reference_dx_ = reference_dy_ = 0;
-    relocated_view_ = false;
-    if (!frame_valid(reference)) {
-        return false;
+    if (!frame_valid(frame)) return false;
+
+    nozzle_mode_ = geometry.bed_left == 0 && geometry.bed_right == 0;
+    if (nozzle_mode_) {
+        if (!nozzle_in_grid(geometry.nozzle_x, geometry.nozzle_y)) return false;
+        sample(frame, current_);
+        calibrated_ = nozzle_tracker_.learn(current_, geometry.nozzle_x, geometry.nozzle_y);
+        if (calibrated_) previous_nozzle_ = {NozzleState::found, geometry.nozzle_x, geometry.nozzle_y};
+    } else if (calibration_valid(geometry)) {
+        sample(frame, reference_);
+        calibration_ = geometry;
+        calibrated_ = true;
     }
-    sample(reference, reference_);
-    calibration_ = geometry;
-    automatic_geometry_ = geometry.bed_left == 0 && geometry.bed_right == 0;
-    if (automatic_geometry_) {
-        if (!nozzle_in_grid(geometry.nozzle_x, geometry.nozzle_y) ||
-            !nozzle_tracker_.learn(reference_, geometry.nozzle_x, geometry.nozzle_y)) return false;
-        const auto edge_score = [&](const BalloonCalibration &line) {
-            if (!calibration_valid(line)) return 0;
-            int score = 0, supported = 0, sampled = 0;
-            for (int x = 8; x < width - 7; x += 8) {
-                if (std::abs(x - geometry.nozzle_x) <= 12) continue;
-                const int y = line.bed_left + (line.bed_right - line.bed_left) * x / (width - 1);
-                const auto &above = reference_[(y - 3) * width + x];
-                const auto &below = reference_[(y + 3) * width + x];
-                int difference = 0;
-                for (int c = 0; c < 3; ++c) difference += std::abs(above[c] - below[c]);
-                score += std::min(difference, 270);
-                supported += difference >= 105;
-                ++sampled;
-            }
-            return supported * 10 >= sampled * 7 ? score : 0;
-        };
-        const auto search = [&](auto consider) {
-            for (int left = std::max(31, geometry.nozzle_y - 4); left < height - 3; ++left) {
-                for (int right = std::max(31, left - 24); right < std::min(height - 3, left + 15); ++right) {
-                    if (consider(BalloonCalibration{geometry.nozzle_x, geometry.nozzle_y, left, right})) {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        };
-        int best = 0;
-        search([&](const BalloonCalibration &line) {
-            const int score = edge_score(line);
-            if (score > best) {
-                best = score;
-                calibration_ = line;
-            }
-            return false;
-        });
-        if (!best || search([&](const BalloonCalibration &line) {
-            // A clearly different line with almost as much support is ambiguous.
-            const int difference = std::abs(line.bed_left - calibration_.bed_left) +
-                                   std::abs(line.bed_right - calibration_.bed_right);
-            return difference >= 20 && 100 * edge_score(line) >= 95 * best;
-        })) return false;
-    }
-    if (!calibration_valid(calibration_)) return false;
-    learned_geometry_ = calibration_;
-    calibrated_ = true;
-    return true;
+    return calibrated_;
 }
 
-bool BalloonPresence::restore_reference(const ObservationGrid &image, const BalloonCalibration &geometry)
+bool BalloonPresence::restore_nozzle(const NozzleSignature &signature)
 {
-    calibrated_ = false;
     reset_sequence();
-    if (!calibration_valid(geometry) || !nozzle_tracker_.learn(image, geometry.nozzle_x, geometry.nozzle_y)) {
-        return false;
-    }
-    reference_ = image;
-    calibration_ = learned_geometry_ = geometry;
-    automatic_geometry_ = calibrated_ = true;
-    reference_dx_ = reference_dy_ = 0;
-    relocated_view_ = false;
-    return true;
+    nozzle_mode_ = true;
+    calibrated_ = nozzle_tracker_.restore(signature);
+    return calibrated_;
 }
 
 void BalloonPresence::reset_presence()
@@ -166,85 +117,30 @@ void BalloonPresence::reset_sequence()
     invalidate();
 }
 
-NozzleObservation BalloonPresence::track_nozzle(uint64_t received_us, bool learned_view)
+NozzleObservation BalloonPresence::track_nozzle(uint64_t received_us)
 {
+    // An old position is only a search hint. After a miss, two fresh
+    // compatible observations are required again.
     const bool had_position = previous_nozzle_.state == NozzleState::found;
-    const int hint_x = had_position ? previous_nozzle_.x : learned_geometry_.nozzle_x;
-    const int hint_y = had_position ? previous_nozzle_.y : learned_geometry_.nozzle_y;
-    auto result = nozzle_tracker_.locate(current_, hint_x, hint_y, false);
-    if (!learned_view && !had_position) result = {NozzleState::missing};
-    if (!learned_view && !relocated_view_) {
-        next_global_search_us_ = 0;
-        result = {NozzleState::missing};
-        previous_nozzle_ = {};
-        nozzle_frames_ = 0;
-    }
-    relocated_view_ = !learned_view;
+    const int x = had_position ? previous_nozzle_.x : -1;
+    const int y = had_position ? previous_nozzle_.y : -1;
+    auto result = had_position ? nozzle_tracker_.locate(current_, x, y, false) :
+                                 NozzleObservation{NozzleState::searching};
     if (result.state != NozzleState::found && received_us >= next_global_search_us_) {
-        // A full search after a large jump runs at most five times per second.
+        // Rate-limit the wider search without delaying the local follow-up.
         next_global_search_us_ = received_us + 200000;
-        result = nozzle_tracker_.locate(current_, hint_x, hint_y, true);
-    }
-
-    if (learned_view && result.state == NozzleState::found &&
-        std::max(std::abs(result.x - learned_geometry_.nozzle_x),
-                 std::abs(result.y - learned_geometry_.nozzle_y)) > 22) {
-        result = {NozzleState::ambiguous};
+        result = nozzle_tracker_.locate(current_, x, y, true);
     }
     if (result.state != NozzleState::found) {
         nozzle_frames_ = 0;
         return result;
     }
-    const int distance = std::max(std::abs(result.x - previous_nozzle_.x),
-                                  std::abs(result.y - previous_nozzle_.y));
-    if (previous_nozzle_.state != NozzleState::found || distance > 4) nozzle_frames_ = 0;
+    if (!had_position || std::max(std::abs(result.x - x), std::abs(result.y - y)) > 4) {
+        nozzle_frames_ = 0;
+    }
     previous_nozzle_ = result;
     if (nozzle_frames_ < 2) ++nozzle_frames_;
-    if (nozzle_frames_ < 2) return {NozzleState::searching};
-    return result;
-}
-
-bool BalloonPresence::reference_matches(int dx, int dy) const
-{
-    // Sparse static background points are compared in the current crop
-    // against their translated reference positions.
-    const auto visit_background = [&](auto visit) {
-        for (int y = 5; y < 54; y += 3) {
-            if (y + dy < 0 || y + dy >= height) continue;
-            for (int x = 2; x < width; x += 3) {
-                if ((y < 28 || x < 23 || x > 136) && x + dx >= 0 && x + dx < width)
-                    visit(y * width + x, (y + dy) * width + x + dx);
-            }
-        }
-    };
-    std::array<std::array<uint16_t, 511>, 3> histogram{};
-    int count = 0;
-    visit_background([&](int i, int current) {
-        for (int c = 0; c < 3; ++c) {
-            ++histogram[c][255 + current_[current][c] - reference_[i][c]];
-        }
-        ++count;
-    });
-    std::array<int, 3> shift{};
-    for (int c = 0; c < 3; ++c) {
-        int accumulated = 0;
-        for (int bin = 0; bin < 511; ++bin) {
-            accumulated += histogram[c][bin];
-            if (accumulated > count / 2) {
-                shift[c] = bin - 255;
-                break;
-            }
-        }
-    }
-    int different = 0;
-    visit_background([&](int i, int current) {
-        int residual = 0;
-        for (int c = 0; c < 3; ++c) {
-            residual += std::abs(current_[current][c] - reference_[i][c] - shift[c]);
-        }
-        different += residual > 72;
-    });
-    return count >= 300 && different * 4 <= count;
+    return nozzle_frames_ >= 2 ? result : NozzleObservation{NozzleState::searching};
 }
 
 void BalloonPresence::create_mask()
@@ -252,22 +148,12 @@ void BalloonPresence::create_mask()
     // The upper background strip is outside the nozzle region. Its median
     // compensates for modest whole-frame exposure shifts without a color preset.
     std::array<std::array<uint16_t, 511>, 3> histograms{};
-    const int x_min = std::max(0, reference_dx_);
-    const int x_max = std::min(width, width + reference_dx_);
-    const int y_min = std::max(0, reference_dy_);
-    const int y_max = std::min(height, height + reference_dy_);
-    unsigned sampled = 0;
-    for (int y = std::max(y_min, 8 + reference_dy_); y < std::min(y_max, 30 + reference_dy_); ++y) {
-        for (int x = x_min; x < x_max; ++x) {
-            const int i = y * width + x;
-            const int ref = (y - reference_dy_) * width + x - reference_dx_;
-            for (int c = 0; c < 3; ++c) {
-                ++histograms[c][255 + current_[i][c] - reference_[ref][c]];
-            }
-            ++sampled;
+    for (int i = 8 * width; i < 30 * width; ++i) {
+        for (int c = 0; c < 3; ++c) {
+            ++histograms[c][255 + current_[i][c] - reference_[i][c]];
         }
     }
-    const unsigned middle = sampled / 2;
+    constexpr unsigned middle = (30 - 8) * width / 2;
     std::array<int, 3> shift{};
     for (int c = 0; c < 3; ++c) {
         unsigned count = 0;
@@ -281,16 +167,15 @@ void BalloonPresence::create_mask()
     }
 
     mask_.fill(0);
-    const int top = std::max({10, calibration_.nozzle_y - 65, y_min});
-    const int left = std::max(x_min, calibration_.nozzle_x - 20);
-    for (int x = left; x < x_max; ++x) {
-        const int bottom = std::min(y_max, bed_at(x) - 1);
+    const int top = std::max(10, calibration_.nozzle_y - 65);
+    const int left = std::max(0, calibration_.nozzle_x - 20);
+    for (int x = left; x < width; ++x) {
+        const int bottom = bed_at(x) - 1;
         for (int y = top; y < bottom; ++y) {
             const int i = y * width + x;
-            const int ref = (y - reference_dy_) * width + x - reference_dx_;
-            const int db = current_[i][0] - reference_[ref][0] - shift[0];
-            const int dg = current_[i][1] - reference_[ref][1] - shift[1];
-            const int dr = current_[i][2] - reference_[ref][2] - shift[2];
+            const int db = current_[i][0] - reference_[i][0] - shift[0];
+            const int dg = current_[i][1] - reference_[i][1] - shift[1];
+            const int dr = current_[i][2] - reference_[i][2] - shift[2];
             mask_[i] = (db + dg + dr >= 45) &&
                        (std::max({std::abs(db), std::abs(dg), std::abs(dr)}) >= 25);
         }
@@ -323,7 +208,7 @@ void BalloonPresence::create_mask()
     }
 }
 
-BalloonObservation BalloonPresence::find_candidate(const NozzleObservation &nozzle)
+BalloonObservation BalloonPresence::find_candidate()
 {
     BalloonObservation found{BalloonState::no_candidate};
     for (int origin = 0; origin < cells; ++origin) {
@@ -331,7 +216,7 @@ BalloonObservation BalloonPresence::find_candidate(const NozzleObservation &nozz
             continue;
         }
         int x0 = width, x1 = 0, y0 = height, y1 = 0;
-        bool near_nozzle = false, near_detected_nozzle = false;
+        bool near_nozzle = false;
         unsigned count = 0;
         auto visit = [&](int p) {
             if (mask_[p]) {
@@ -349,11 +234,6 @@ BalloonObservation BalloonPresence::find_candidate(const NozzleObservation &nozz
             y1 = std::max(y1, y);
             const int dx = calibration_.nozzle_x - x, dy = calibration_.nozzle_y - y;
             near_nozzle |= dx * dx + dy * dy <= anchor_radius * anchor_radius;
-            if (nozzle.state == NozzleState::found) {
-                const int detected_dx = nozzle.x - x, detected_dy = nozzle.y - y;
-                near_detected_nozzle |= detected_dx * detected_dx + detected_dy * detected_dy
-                                       <= anchor_radius * anchor_radius;
-            }
             if (x > 0) visit(p - 1);
             if (x < width - 1) visit(p + 1);
             if (y > 0) visit(p - width);
@@ -368,7 +248,7 @@ BalloonObservation BalloonPresence::find_candidate(const NozzleObservation &nozz
         if (found.state == BalloonState::candidate) {
             return {BalloonState::ambiguous};
         }
-        found = {BalloonState::candidate, x0, y0, w, h, count, nozzle, near_detected_nozzle};
+        found = {BalloonState::candidate, x0, y0, w, h, count};
     }
     return found;
 }
@@ -390,38 +270,16 @@ BalloonObservation BalloonPresence::observe(const BalloonFrame &frame, uint64_t 
     last_received_us_ = received_us;
 
     sample(frame, current_);
-    NozzleObservation nozzle;
-    int dx = 0, dy = 0;
-    calibration_ = learned_geometry_;
-    if (automatic_geometry_) {
-        const bool learned_view = reference_matches(0, 0);
-        nozzle = track_nozzle(received_us, learned_view);
-        if (!learned_view) {
-            dx = nozzle.x - learned_geometry_.nozzle_x;
-            dy = nozzle.y - learned_geometry_.nozzle_y;
-            if (nozzle.state != NozzleState::found || !nozzle.translation_only || !reference_matches(dx, dy)) {
-                reset_presence();
-                BalloonObservation observation{BalloonState::view_changed};
-                observation.nozzle = nozzle;
-                return observation;
-            }
-            const int offset = dy - (learned_geometry_.bed_right - learned_geometry_.bed_left) * dx / (width - 1);
-            calibration_ = {nozzle.x, nozzle.y, learned_geometry_.bed_left + offset,
-                            learned_geometry_.bed_right + offset};
-            if (!calibration_valid(calibration_)) {
-                reset_presence();
-                BalloonObservation observation{BalloonState::view_changed};
-                observation.nozzle = nozzle;
-                return observation;
-            }
-        }
+    if (nozzle_mode_) {
+        const auto nozzle = track_nozzle(received_us);
+        BalloonObservation result{nozzle.state == NozzleState::found ? BalloonState::nozzle_only :
+                                                                       BalloonState::nozzle_required};
+        result.nozzle = nozzle;
+        return result;
     }
-    if (dx != reference_dx_ || dy != reference_dy_) reset_presence();
-    reference_dx_ = dx;
-    reference_dy_ = dy;
+
     create_mask();
-    BalloonObservation current = find_candidate(nozzle);
-    current.nozzle = nozzle;
+    BalloonObservation current = find_candidate();
     if (current.state != BalloonState::candidate) {
         reset_presence();
         return current;

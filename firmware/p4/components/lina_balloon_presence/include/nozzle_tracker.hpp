@@ -14,26 +14,33 @@ enum class NozzleState { unavailable, missing, ambiguous, searching, found };
 struct NozzleObservation {
     NozzleState state = NozzleState::unavailable;
     int x = 0, y = 0;
-    bool translation_only = false;
+};
+
+struct NozzleProbe {
+    int16_t ax, ay, bx, by, contrast, section;
+};
+
+struct NozzleSignature {
+    uint16_t count = 0;
+    uint16_t reserved = 0;
+    std::array<NozzleProbe, 36> probes{};
 };
 
 class NozzleTracker {
 public:
     bool learn(const ObservationGrid &reference, int x, int y);
+    static bool signature_valid(const NozzleSignature &signature);
+    bool restore(const NozzleSignature &signature);
+    const NozzleSignature &signature() const { return signature_; }
     NozzleObservation locate(const ObservationGrid &image, int hint_x, int hint_y, bool search_all) const;
 
 private:
-    struct Probe {
-        int8_t ax, ay, bx, by;
-        int16_t contrast;
-        uint8_t section;
-    };
     struct Pattern {
-        std::array<Probe, 36> probes{};
+        std::array<NozzleProbe, 36> probes{};
     };
     static constexpr int variant_count = 15;
     std::array<Pattern, variant_count> patterns_{};
-    unsigned count_ = 0;
+    NozzleSignature signature_{};
     int score(const ObservationGrid &image, const Pattern &pattern, int x, int y) const;
 };
 

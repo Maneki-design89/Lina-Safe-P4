@@ -83,7 +83,8 @@ const char *state_name(lina::BalloonState state)
     switch (state) {
     case lina::BalloonState::uncalibrated: return "uncalibrated";
     case lina::BalloonState::invalid_frame: return "invalid_frame";
-    case lina::BalloonState::view_changed: return "view_changed";
+    case lina::BalloonState::nozzle_required: return "nozzle_required";
+    case lina::BalloonState::nozzle_only: return "nozzle_only";
     case lina::BalloonState::no_candidate: return "no_candidate";
     case lina::BalloonState::ambiguous: return "ambiguous";
     case lina::BalloonState::candidate: return "candidate";
@@ -169,8 +170,7 @@ void analyze(void *argument)
         xSemaphoreGive(work.lock);
 
         if (save_reference) {
-            const bool saved = lina::save_balloon_profile(work.detector->reference_image(),
-                                                          work.detector->learned_geometry());
+            const bool saved = lina::save_balloon_profile(work.detector->nozzle_signature());
             xSemaphoreTake(work.lock, portMAX_DELAY);
             const bool activate = work.auto_resume && !work.reference_needed;
             if (activate) work.reference_saved = saved;
@@ -229,30 +229,22 @@ Observer *initialize()
 extern "C" void balloon_observer_boot(void (*set_autonomous)(bool))
 {
     set_autonomous_mode = set_autonomous;
-    auto *image = static_cast<lina::ObservationGrid *>(
-        heap_caps_malloc(sizeof(lina::ObservationGrid), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!image) {
-        ESP_LOGW(tag, "No memory to restore optical reference");
-        return;
-    }
-    new (image) lina::ObservationGrid;
-    lina::BalloonCalibration geometry{};
+    lina::NozzleSignature signature{};
     bool restored = false;
-    if (lina::load_balloon_profile(*image, geometry)) {
+    if (lina::load_balloon_profile(signature)) {
         Observer *work = initialize();
-        if (work && work->detector->restore_reference(*image, geometry)) {
+        if (work && work->detector->restore_nozzle(signature)) {
             xSemaphoreTake(work->lock, portMAX_DELAY);
             work->reference_needed = false;
             work->auto_resume = work->reference_saved = true;
             work->state = "waiting_camera";
             xSemaphoreGive(work->lock);
             restored = true;
-            ESP_LOGI(tag, "Restored optical reference");
+            ESP_LOGI(tag, "Restored nozzle signature");
         } else {
-            ESP_LOGW(tag, "Could not restore optical reference");
+            ESP_LOGW(tag, "Could not restore nozzle signature");
         }
     }
-    heap_caps_free(image);
     if (restored && set_autonomous_mode) set_autonomous_mode(true);
 }
 
@@ -398,7 +390,6 @@ extern "C" balloon_observer_status_t balloon_observer_status(void)
             status.height = work->result.height;
             status.area = work->result.area;
             status.present = work->result.state == lina::BalloonState::present;
-            status.anchored_present = status.present && work->result.near_detected_nozzle;
             const auto &nozzle = work->result.nozzle;
             status.nozzle_state = nozzle_state_name(nozzle.state);
             if (nozzle.state == lina::NozzleState::found) {

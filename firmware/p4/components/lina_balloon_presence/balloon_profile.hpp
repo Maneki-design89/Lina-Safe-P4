@@ -1,10 +1,10 @@
 #pragma once
 
-#include "balloon_presence.hpp"
+#include "nozzle_tracker.hpp"
 
 namespace lina {
 
-bool load_balloon_profile(ObservationGrid &image, BalloonCalibration &geometry);
-bool save_balloon_profile(const ObservationGrid &image, const BalloonCalibration &geometry);
+bool load_balloon_profile(NozzleSignature &signature);
+bool save_balloon_profile(const NozzleSignature &signature);
 
 }

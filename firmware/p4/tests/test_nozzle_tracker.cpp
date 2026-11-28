@@ -38,16 +38,24 @@ int main()
     assert(sample.state == NozzleState::found && sample.x == x && sample.y == y);
 
     constexpr int moved_x = 86, moved_y = 48;
-    image.fill({37, 37, 37});
+    // Restore only the learned probes and change the entire area outside the connector.
+    const auto learned = tracker.signature();
+    lina::NozzleTracker restored;
+    assert(restored.restore(learned));
+    auto invalid = learned;
+    invalid.probes[0].section = 7;
+    assert(!restored.restore(invalid));
+    assert(restored.restore(learned));
+    image.fill({116, 163, 215});
     copy_connector(reference, x, y, image, moved_x, moved_y);
-    sample = tracker.locate(image, x, y, true);
+    sample = restored.locate(image, -1, -1, true);
     assert(sample.state == NozzleState::found && sample.x == moved_x && sample.y == moved_y);
     for (int dy = -10; dy <= 9; ++dy) {
         for (int dx = -8; dx <= 5; ++dx) {
             image[(moved_y + dy) * width + moved_x + dx] = {120, 151, 183};
         }
     }
-    sample = tracker.locate(image, moved_x, moved_y, false);
+    sample = restored.locate(image, moved_x, moved_y, false);
     assert(sample.state == NozzleState::found && std::abs(sample.x - moved_x) <= 1 &&
            std::abs(sample.y - moved_y) <= 1);
 
@@ -56,5 +64,5 @@ int main()
     copy_connector(reference, x, y, image, 90, 46);
     copy_connector(reference, x, y, image, 124, 82);
     assert(tracker.locate(image, x, y, true).state == NozzleState::ambiguous);
-    std::puts("PASS: learned connector, relocation, partial cover, full cover, and ambiguous match");
+    std::puts("PASS: stored connector signature, changed background after relocation, partial cover, full cover, and ambiguous match");
 }

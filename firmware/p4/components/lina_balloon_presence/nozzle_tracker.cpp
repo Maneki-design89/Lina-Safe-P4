@@ -32,7 +32,8 @@ int rounded(int hundredths)
 
 bool NozzleTracker::learn(const ObservationGrid &reference, int x, int y)
 {
-    count_ = 0;
+    signature_ = {};
+    NozzleSignature learned;
     if (x < 15 || x + 2 >= observation_width || y < 10 || y + 10 >= observation_height) {
         return false;
     }
@@ -41,7 +42,7 @@ bool NozzleTracker::learn(const ObservationGrid &reference, int x, int y)
     // the training region so a single bright edge cannot furnish all probes.
     std::array<unsigned, 6> per_region{};
     for (unsigned region = 0; region < per_region.size(); ++region) {
-        std::array<Probe, 64> choices{};
+        std::array<NozzleProbe, 64> choices{};
         unsigned used = 0;
         const int x0 = -30 + static_cast<int>(region % 3) * 10;
         const int y0 = region < 3 ? -8 : 0;
@@ -55,42 +56,72 @@ bool NozzleTracker::learn(const ObservationGrid &reference, int x, int y)
                     if (x + ax < 0 || x + bx >= observation_width) continue;
                     const int difference = luma(reference, x + bx, y + by) - luma(reference, x + ax, y + ay);
                     if (std::abs(difference) >= 16) {
-                        choices[used++] = {static_cast<int8_t>(ax), static_cast<int8_t>(ay),
-                                           static_cast<int8_t>(bx), static_cast<int8_t>(by),
+                        choices[used++] = {static_cast<int16_t>(ax), static_cast<int16_t>(ay),
+                                           static_cast<int16_t>(bx), static_cast<int16_t>(by),
                                            static_cast<int16_t>(difference),
-                                           static_cast<uint8_t>(region % 3)};
+                                           static_cast<int16_t>(region % 3)};
                     }
                 }
             }
         }
-        std::sort(choices.begin(), choices.begin() + used, [](const Probe &a, const Probe &b) {
+        std::sort(choices.begin(), choices.begin() + used, [](const NozzleProbe &a, const NozzleProbe &b) {
             return std::abs(a.contrast) > std::abs(b.contrast);
         });
         per_region[region] = std::min(used, 6U);
         for (unsigned i = 0; i < per_region[region]; ++i) {
-            const auto &p = choices[i];
-            for (unsigned variant = 0; variant < variant_count; ++variant) {
-                const auto [c, s] = transforms[variant];
-                patterns_[variant].probes[count_] = {
-                    static_cast<int8_t>(rounded(c * p.ax - s * p.ay)),
-                    static_cast<int8_t>(rounded(s * p.ax + c * p.ay)),
-                    static_cast<int8_t>(rounded(c * p.bx - s * p.by)),
-                    static_cast<int8_t>(rounded(s * p.bx + c * p.by)), p.contrast, p.section};
-            }
-            ++count_;
+            learned.probes[learned.count++] = choices[i];
         }
     }
-    if (count_ < 12 || std::count_if(per_region.begin(), per_region.end(), [](unsigned n) { return n >= 2; }) < 3) {
-        count_ = 0;
+    return restore(learned);
+}
+
+bool NozzleTracker::signature_valid(const NozzleSignature &signature)
+{
+    if (signature.reserved || signature.count < 12 || signature.count > signature.probes.size()) return false;
+    std::array<unsigned, 6> support{};
+    for (unsigned i = 0; i < signature.count; ++i) {
+        const auto &p = signature.probes[i];
+        if (p.ax < -32 || p.ax > 1 || p.bx < -32 || p.bx > 1 ||
+            p.ay < -10 || p.ay > 8 || p.by < -10 || p.by > 8 ||
+            p.section < 0 || p.section > 2 || std::abs(p.contrast) < 16 || std::abs(p.contrast) > 255) {
+            return false;
+        }
+        const int distance = std::abs(p.ax - p.bx) + std::abs(p.ay - p.by);
+        if (distance != 4 || (p.ax != p.bx && p.ay != p.by)) return false;
+        const int section = ((p.ax + p.bx) / 2 + 30) / 10;
+        if (section != p.section) return false;
+        const int side = p.ay + p.by < 0 ? 0 : 3;
+        ++support[side + p.section];
     }
-    return count_ != 0;
+    return std::count_if(support.begin(), support.end(), [](unsigned n) { return n >= 2; }) >= 3;
+}
+
+bool NozzleTracker::restore(const NozzleSignature &signature)
+{
+    if (!signature_valid(signature)) {
+        signature_ = {};
+        return false;
+    }
+    for (unsigned i = 0; i < signature.count; ++i) {
+        const auto &p = signature.probes[i];
+        for (unsigned variant = 0; variant < variant_count; ++variant) {
+            const auto [c, s] = transforms[variant];
+            patterns_[variant].probes[i] = {
+                static_cast<int16_t>(rounded(c * p.ax - s * p.ay)),
+                static_cast<int16_t>(rounded(s * p.ax + c * p.ay)),
+                static_cast<int16_t>(rounded(c * p.bx - s * p.by)),
+                static_cast<int16_t>(rounded(s * p.bx + c * p.by)), p.contrast, p.section};
+        }
+    }
+    signature_ = signature;
+    return true;
 }
 
 int NozzleTracker::score(const ObservationGrid &image, const Pattern &pattern, int x, int y) const
 {
     std::array<int, 3> quality{};
     std::array<int, 3> capacity{};
-    for (unsigned i = 0; i < count_; ++i) {
+    for (unsigned i = 0; i < signature_.count; ++i) {
         const auto &p = pattern.probes[i];
         capacity[p.section] += 4;
         const int ax = x + p.ax, ay = y + p.ay, bx = x + p.bx, by = y + p.by;
@@ -119,15 +150,15 @@ int NozzleTracker::score(const ObservationGrid &image, const Pattern &pattern, i
 
 NozzleObservation NozzleTracker::locate(const ObservationGrid &image, int hint_x, int hint_y, bool search_all) const
 {
-    if (!count_) return {};
-    struct Candidate { int x = 0, y = 0, value = 0; unsigned variant = 0; };
+    if (!signature_.count) return {};
+    struct Candidate { int x = 0, y = 0, value = 0; };
     const auto distance = [](const Candidate &a, const Candidate &b) {
         return std::max(std::abs(a.x - b.x), std::abs(a.y - b.y));
     };
     Candidate best;
     const auto consider = [&](int x, int y, unsigned variant, Candidate &first) {
         const int value = score(image, patterns_[variant], x, y);
-        if (value > first.value) first = {x, y, value, variant};
+        if (value > first.value) first = {x, y, value};
     };
 
     const int x0 = search_all ? 0 : std::max(0, hint_x - 8);
@@ -169,7 +200,7 @@ NozzleObservation NozzleTracker::locate(const ObservationGrid &image, int hint_x
         }
         if (competitor.value >= best.value - 8) return {NozzleState::ambiguous};
     }
-    return {NozzleState::found, best.x, best.y, best.variant == 0};
+    return {NozzleState::found, best.x, best.y};
 }
 
 }

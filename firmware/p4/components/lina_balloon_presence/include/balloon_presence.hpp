@@ -16,8 +16,7 @@ struct BalloonFrame {
     unsigned height;
 };
 
-// All coordinates are on the 160 x 120 observation grid. Set both bed coordinates to zero
-// to learn the bed and the connector from the reference image.
+// All coordinates are on the 160 x 120 grid. Two zero bed coordinates select nozzle-only learning.
 struct BalloonCalibration {
     int nozzle_x;
     int nozzle_y;
@@ -25,14 +24,13 @@ struct BalloonCalibration {
     int bed_right;
 };
 
-enum class BalloonState { uncalibrated, invalid_frame, view_changed, no_candidate, ambiguous, candidate, present };
+enum class BalloonState { uncalibrated, invalid_frame, nozzle_required, nozzle_only, no_candidate, ambiguous, candidate, present };
 
 struct BalloonObservation {
     BalloonState state = BalloonState::uncalibrated;
     int x = 0, y = 0, width = 0, height = 0;
     unsigned area = 0; // observation-grid pixels, not a physical measurement
     NozzleObservation nozzle{};
-    bool near_detected_nozzle = false;
 };
 
 class BalloonPresence {
@@ -40,9 +38,8 @@ public:
     static bool nozzle_in_grid(int x, int y);
     static bool calibration_valid(const BalloonCalibration &geometry);
     bool calibrate(const BalloonFrame &reference, const BalloonCalibration &geometry);
-    bool restore_reference(const ObservationGrid &image, const BalloonCalibration &geometry);
-    const ObservationGrid &reference_image() const { return reference_; }
-    BalloonCalibration learned_geometry() const { return learned_geometry_; }
+    bool restore_nozzle(const NozzleSignature &signature);
+    const NozzleSignature &nozzle_signature() const { return nozzle_tracker_.signature(); }
     // Call on camera loss or failed decode.
     void invalidate();
     void reset_sequence();
@@ -55,14 +52,12 @@ private:
     using Color = std::array<uint8_t, 3>;
 
     bool calibrated_ = false;
-    bool automatic_geometry_ = false;
-    BalloonCalibration calibration_{}, learned_geometry_{};
+    bool nozzle_mode_ = false;
+    BalloonCalibration calibration_{};
     NozzleTracker nozzle_tracker_{};
     NozzleObservation previous_nozzle_{};
     uint64_t next_global_search_us_ = 0;
-    int reference_dx_ = 0, reference_dy_ = 0;
     unsigned nozzle_frames_ = 0;
-    bool relocated_view_ = false;
     uint64_t last_sequence_ = 0;
     uint64_t last_received_us_ = 0;
     uint64_t first_candidate_us_ = 0;
@@ -79,10 +74,9 @@ private:
     static void sample(const BalloonFrame &frame, std::array<Color, cells> &grid);
     int bed_at(int x) const;
     void create_mask();
-    bool reference_matches(int dx, int dy) const;
-    NozzleObservation track_nozzle(uint64_t received_us, bool learned_view);
+    NozzleObservation track_nozzle(uint64_t received_us);
     void reset_presence();
-    BalloonObservation find_candidate(const NozzleObservation &nozzle);
+    BalloonObservation find_candidate();
 };
 
 }
