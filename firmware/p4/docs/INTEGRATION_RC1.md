@@ -6,6 +6,14 @@ Die V01-Änderungen für Kamera-Lebensdauer, VGA-MJPEG (angestrebt 15 fps), WLAN
 
 Der gemeinsame Ausgangscommit beider Linien ist `6964ed842ddfcca15f2d3d5112e0e9259485c485`. Für den Integrationsvergleich wurden außerdem die Referenzen für MJPEG-Diagnose (`f5d3db6e632b1979beed9a1fb9c6d71227b771c1`), Frame-Zuordnung (`de9ba5d4b3740b1c457399d4bbfbdfcae799594a`), Browser-Observer (`91d0e1b0bbad90d3a3cd205706d882f335892e1e`), stabile Kamera (`d4b0132b07244f931b5c9d0bdea3573b41ec48e1`) und native Ballondiagnose (`2a57f44ecec7e15ba60529f35582cb602b528abd`) geprüft.
 
+## Build- und Hardwarestatus des aktuellen Erkennungsstands
+
+Quellstand `9d3c9880a8527ac7aca256a21036a30e0fddcb02` auf `phase2/p4-current-balloon-position`.
+
+- 2026-11-28: ESP32-P4-Cross-Build mit ESP-IDF 6.1 und RISC-V GCC 15.2.0 bestanden. Test-Binärdateien mit WLAN-Platzhaltern sind nicht zum Flashen freigegeben.
+- 2026-11-30: Der Nutzer hat einen erfolgreichen Build auf seinem Rechner gemeldet. Buildprotokoll und Binärprüfsummen dieses Laufs liegen zur Prüfung nicht vor.
+- Offen: Hardwareprüfung von Kamerastart und WLAN, P4-Erkennung ohne geöffneten Browser sowie Verhalten bei anderer Kameraposition und teilweiser Verdeckung.
+
 ## Lokal bauen
 
 1. ESP-IDF v6.1 mit ESP32-P4-Ziel und RISC-V GCC 15.2.0 aktivieren.
